@@ -206,6 +206,48 @@
     become: true
     when: is_xps13 is succeeded
 
+  - name: install keyd
+    apt:
+      name: keyd
+      state: present
+    become: true
+    when: is_xps13 is succeeded
+  - name: configure mechanical function key layer
+    copy:
+      dest: /etc/keyd/default.conf
+      mode: '0644'
+      content: |
+        [ids]
+        *
+
+        [main]
+        leftmeta = layer(fn)
+
+        [fn]
+        grave = esc
+        1 = f1
+        2 = f2
+        3 = f3
+        4 = f4
+        5 = f5
+        6 = f6
+        7 = f7
+        8 = f8
+        9 = f9
+        0 = f10
+        minus = f11
+        equal = f12
+        backspace = delete
+    become: true
+    when: is_xps13 is succeeded
+    register: keyd_config
+  - name: enable and start keyd
+    systemd:
+      name: keyd
+      enabled: true
+      state: "{{ 'restarted' if keyd_config.changed else 'started' }}"
+    become: true
+    when: is_xps13 is succeeded
 #pm-suspend/pm-utils
 #https://www.reddit.com/r/linuxhardware/comments/nhl63r/dell_xps_13_9310_suspended_battery_drain/
 #https://unix.stackexchange.com/questions/128068/changing-systemd-handlelidswitch-setting-during-run-time
