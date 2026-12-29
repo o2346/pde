@@ -1296,22 +1296,12 @@
       state: latest
     become: true
     when: avoid_some is failed
-  - name: Creates directory
-    file:
-      path: /opt/plantuml
-      state: directory
+  - name: Install PlantUML from distribution packages
+    apt:
+      name: plantuml
+      state: present
     become: true
-  - name: check existence of plantuml
-    stat: path=/opt/plantuml/plantuml.jar
-    register: has_plantml
-  - name: download PlantUML
-    get_url:
-      url: http://sourceforge.net/projects/plantuml/files/plantuml.jar/download
-#https://unix.stackexchange.com/questions/74334/how-to-download-files-with-wget-where-the-page-makes-you-wait-for-download
-      dest: /opt/plantuml/
-      mode: 0555
-    become: true
-    when: not has_plantml.stat.exists
+    when: avoid_some is failed
 
 #
 # latex
