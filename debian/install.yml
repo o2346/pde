@@ -187,10 +187,6 @@
     become: true
     when: is_xps13_9310 is succeeded
   - name: overwrite capslock as ctrl key
-    command: /usr/bin/setxkbmap -option "ctrl:nocaps"
-    become: true
-    when: is_xps13 is succeeded
-  - name: overwrite capslock as ctrl key
     lineinfile:
       dest: /etc/default/keyboard
       regexp: "^XKBOPTIONS="
@@ -203,6 +199,13 @@
     apt:
       name: keyd
       state: present
+    become: true
+    when: is_xps13 is succeeded
+  - name: Ensure keyd configuration directory exists
+    file:
+      path: /etc/keyd
+      state: directory
+      mode: '0755'
     become: true
     when: is_xps13 is succeeded
   - name: configure mechanical function key layer
