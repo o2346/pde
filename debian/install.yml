@@ -59,37 +59,7 @@
 #
 # dist-upgrade
 #
-  - name: refer flag that indicates dist-upgrade has been done
-    command: ls /var/tmp/pde_is_dist_upgraded
-    register: is_dist_upgraded
-    ignore_errors: true
-  - name: dist-upgrade - Update all packages to the latest version
-    apt:
-      upgrade: dist
-      update_cache: yes
-    become: true
-    when: is_dist_upgraded is failed
-  - name: Settle flag it has been done
-    command: touch /var/tmp/pde_is_dist_upgraded
-    become: true
-
-#
-# full-upgrade
-#
-  #https://www.kali.org/docs/general-use/updating-kali/
-  - name: refer flag that indicates full-upgrade has been done
-    command: ls /var/tmp/pde_is_full_upgraded
-    register: is_full_upgraded
-    ignore_errors: true
-  - name: full-upgrade
-    apt:
-      upgrade: full
-      update_cache: yes
-    become: true
-    when: is_full_upgraded is failed
-  - name: Settle flag it has been done
-    command: touch /var/tmp/pde_is_full_upgraded
-    become: true
+  # OS update is intentionally performed before provisioning; avoid duplicate full upgrades.
 
 #\begin{device.wireless}
 #
