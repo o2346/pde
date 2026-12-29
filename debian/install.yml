@@ -698,22 +698,12 @@
     debug:
       msg: "nothing found, newly installing Node.js"
     when: is_node_installed is failed
-  - name: Node.js - Download preinstaller
-    get_url:
-      url: https://deb.nodesource.com/setup_current.x
-      dest: "/tmp/nodesetup.sh"
-      mode: 0665
-    when: is_node_installed is failed
-  - name: Node.js - preinstall
-    command: bash -E "/tmp/nodesetup.sh"
-    become: true
-    when: is_node_installed is failed
-  - name:  Node.js - Install
+  - name: Install Node.js from distribution repository
     apt:
       name:
         - nodejs
-      update_cache: yes
-      state: latest
+        - npm
+      state: present
     become: true
     when: is_node_installed is failed
 
@@ -721,36 +711,9 @@
 # AWS
 #
 #https://docs.aws.amazon.com/cli/latest/userguide/install-cliv2-linux.html
-  - name: aws - checking already installed
-    command: which aws
-    register: is_aws_installed
-    ignore_errors: true
-  - name: aws - checking already downloaded
-    command: ls /tmp/awscliv2.zip
-    register: is_aws_downloaded
-    ignore_errors: true
-  - name: Print on failed
-    debug:
-      msg: "nothing found, newly installing AWS"
-    when: is_aws_installed is failed
-  - name: aws - install
-    shell: curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-    args:
-      chdir: /tmp/
-    when: is_aws_installed is failed and is_aws_downloaded is failed
-    become: true
-  - name: aws - install
-    shell: unzip awscliv2.zip
-    args:
-      chdir: /tmp/
-    when: is_aws_installed is failed and is_aws_downloaded is failed
-    become: true
-  - name: aws - install
-    shell: ./aws/install
-    args:
-      chdir: /tmp/
-    when: is_aws_installed is failed
-    become: true
+  # AWS CLI v2 archive installer is intentionally deferred.
+  # It previously relied on unverified downloads and stale extraction state.
+
 
   - name: uninstall packages
     apt:
@@ -1371,136 +1334,8 @@
 # https://developer.android.com/studio/install
 # https://www.fosshub.com/Android-x86.html
 #
-  - name: refer a sign of android-studio
-    command: ls /opt/android-studio
-    register: is_androidstudio_installed
-    ignore_errors: true
-  - name: refer a sign of android-studio
-    shell: ls /tmp/android-studio*tar.gz
-    register: is_androidstudio_downloaded
-    ignore_errors: true
-    when: is_androidstudio_installed is failed
-  - name: install dependencies for Android studio installation
-    apt:
-      name:
-        - wget
-        - curl
-      state: latest
-    become: true
-    when: is_androidstudio_installed is failed
-  - name: download Android Studio
-    shell: curl https://developer.android.com/studio | grep -iEoh "http.*linux\.tar\.gz" | xargs wget -P /tmp/
-    when: is_androidstudio_downloaded is failed
-  - name: Extract saved Android Studio
-    shell: ls /tmp/android-studio*.tar.gz | xargs -I{} tar -xf {} -C /opt/
-    when: is_androidstudio_installed is failed
-    become: true
+  # Android Studio direct-download scraper deferred: upstream HTML is not an API.
 
-# Optional Linuxbrew/AWS SAM installation deferred; never block base provisioning.
-
-#
-#Mitmproxy
-#
-#https://docs.mitmproxy.org/stable/overview-installation/
-  - name: Mitmproxy - install pipx
-    apt:
-      name:
-        - pipx
-      state: latest
-      update_cache: yes
-    become: true
-  - name: Mitmproxy - install
-    command: pipx install mitmproxy
-    register: pipx_mitmproxy
-    failed_when: pipx_mitmproxy.rc != 0 and 'already seems to be installed' not in pipx_mitmproxy.stderr
-
-#
-# Brave https://brave.com/linux/#release-channel-installation
-#
-  - name: Brave - Check
-    command: which brave-browser
-    register: brave_prep
-    ignore_errors: true
-    become: yes
-  - name: Brave - installation
-    command: sudo curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
-    become: yes
-    when: brave_prep is failed
-  - name: Brave - installation
-    shell: echo "deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main"|sudo tee /etc/apt/sources.list.d/brave-browser-release.list
-    become: yes
-    when: brave_prep is failed
-  - name: Brave - installation
-    apt:
-      name:
-        - brave-browser
-      state: latest
-      update_cache: yes
-    become: true
-    when: brave_prep is failed
-
-#
-# teams-for-linux https://github.com/IsmaelMartinez/teams-for-linux
-#
-  - name: Teams - Check
-    shell: sudo apt search teams-for-linux | grep installed
-    register: teams_prep
-    ignore_errors: true
-    become: yes
-  - name: Teams - installation
-    command: sudo mkdir -p /etc/apt/keyrings
-    become: yes
-    when: teams_prep is failed
-  - name: Teams - installation
-    command: sudo wget -qO /etc/apt/keyrings/teams-for-linux.asc https://repo.teamsforlinux.de/teams-for-linux.asc
-    become: yes
-    when: teams_prep is failed
-  - name: Teams - installation
-    shell: echo "deb [signed-by=/etc/apt/keyrings/teams-for-linux.asc arch=$(dpkg --print-architecture)] https://repo.teamsforlinux.de/debian/ stable main" | sudo tee /etc/apt/sources.list.d/teams-for-linux-packages.list
-    become: yes
-    when: teams_prep is failed
-  - name: Teams - installation
-    apt:
-      name:
-        - teams-for-linux
-      state: latest
-      update_cache: yes
-    become: true
-    when: teams_prep is failed
-
-#
-# gem install asciidoc extentions
-#
-  - name: Install Asciidoctor extensions
-    community.general.gem:
-      name: "{{ item }}"
-      state: present
-      user_install: true
-    loop:
-      - asciidoctor-diagram
-      - asciidoctor-diagram-plantuml
-      #sudo apt install -y asciidoc asciidoc-common asciidoctor ruby-asciidoctor-plantuml ruby-asciidoctor-include-ext%
-      #sudo gem install asciidoctor-diagram-plantuml asciidoctor-diagram
-      #asciidoctor -r asciidoctor-diagram /tmp/uml.adoc
-      #https://discuss.asciidoctor.org/AsciiDoctor-PDF-amp-slide-show-presentations-td6053.html
-
-#
-# https://askubuntu.com/a/1233759
-#
-  - name: Suppress notifications, annoying
-    command: gsettings set org.gnome.desktop.notifications show-banners false
-
-#
-# pip all packages upgrade
-#
-#https://www.activestate.com/resources/quick-reads/how-to-update-all-python-packages/
-
-#
-# npm all packages upgrade
-#
-#https://docs.npmjs.com/updating-packages-downloaded-from-the-registry
-  - name: npm upgrade
-    command: npm update -g
 
 #
 # brew
