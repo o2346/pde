@@ -29,7 +29,7 @@
 
   - name: Print ansible_distribution
     debug:
-      msg: "{{ ansible_distribution }}"
+      msg: "{{ ansible_facts['distribution'] }}"
 
   - name: Print how re-run playbook for handy
     debug:
@@ -82,7 +82,7 @@
   - name: wifi:BCM4360 - Install kernel headers and Broadcom STA driver
     apt:
       name:
-        - "linux-headers-{{ ansible_kernel }}"
+        - "linux-headers-{{ ansible_facts['kernel'] }}"
         - broadcom-sta-dkms
       state: present
     when: is_BCM4360.rc == 0
@@ -118,7 +118,7 @@
             - dkms
             - build-essential
             - git
-            - "linux-headers-{{ ansible_kernel }}"
+            - "linux-headers-{{ ansible_facts['kernel'] }}"
           state: present
       - name: Clone rtw88 upstream driver
         git:
@@ -139,7 +139,7 @@
           mode: '0644'
   - name: wifi:2357:011e - Ensure distribution firmware is installed
     apt:
-      name: "{{ 'linux-firmware' if ansible_distribution in ['Linux Mint', 'Ubuntu'] else 'firmware-realtek' }}"
+      name: "{{ 'linux-firmware' if ansible_facts['distribution'] in ['Linux Mint', 'Ubuntu'] else 'firmware-realtek' }}"
       state: present
     when: is_tplink_ac600.rc == 0 and rtw88_available.rc == 0
     become: true
@@ -300,7 +300,7 @@
     file:
       path: ~/.hushlogin
       state: touch
-    when: ansible_distribution == 'Kali GNU/Linux'
+    when: ansible_facts['distribution'] in ['Kali', 'Kali GNU/Linux']
 #https://raymii.org/s/tutorials/Ansible_-_Only_if_on_specific_distribution_or_distribution_version.html
 
 #
@@ -311,9 +311,9 @@
 #- name: disable service network-manager
 #   service: name=network-manager state=stopped enabled=no
 #   become: true
-  - name: add "{{ansible_user_id}}" into group netdev
+  - name: add "{{ansible_facts['user_id']}}" into group netdev
     user:
-      name: "{{ansible_user_id}}"
+      name: "{{ansible_facts['user_id']}}"
       groups: netdev
       append: yes
     become: true
@@ -356,7 +356,7 @@
         - build-essential
       state: latest
     become: true
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: clone stderred
     git:
       repo: https://github.com/sickill/stderred
@@ -430,19 +430,19 @@
 #
   - name: Theme - Window borders
     command: gsettings set org.cinnamon.desktop.wm.preferences theme "Mint-Y-Dark"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Icons
     command: gsettings set org.cinnamon.desktop.interface icon-theme "Mint-Y"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Controls
     command: gsettings set org.cinnamon.desktop.interface gtk-theme "Adwaita-dark"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Mouse Pointer
     command: gsettings set org.cinnamon.desktop.interface cursor-theme "Adwaita"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Desktop
     command: gsettings set org.cinnamon.theme name "Mint-Y-Dark-Blue"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # Set timezone
@@ -654,12 +654,24 @@
       name:
         - fcitx5
         - fcitx5-mozc
+        - im-config
       state: latest
       install_recommends: yes
     become: true
     when: avoid_some is failed
+  - name: Detect im-config command-line syntax
+    command: im-config -h
+    register: im_config_help
+    changed_when: false
+    # Older im-config releases may treat -h as an unknown option.
+    failed_when: im_config_help.rc not in [0, 1]
+    when: avoid_some is failed
   - name: set fcitx as default, restarting is required
-    command: im-config -n fcitx5
+    command:
+      argv:
+        - im-config
+        - "{{ '-w' if '-w <name>' in (im_config_help.stdout ~ im_config_help.stderr) else '-n' }}"
+        - fcitx5
     when: avoid_some is failed
     #https://stackoverflow.com/questions/52743147/changing-ansible-loop-due-to-v2-11-deprecation
     #Configure
@@ -713,7 +725,7 @@
         register: aws_cli_tmp
       - name: AWS CLI v2 - Download vendor archive
         get_url:
-          url: "https://awscli.amazonaws.com/awscli-exe-linux-{{ ansible_architecture }}.zip"
+          url: "https://awscli.amazonaws.com/awscli-exe-linux-{{ ansible_facts['architecture'] }}.zip"
           dest: "{{ aws_cli_tmp.path }}/awscliv2.zip"
           mode: '0600'
       - name: AWS CLI v2 - Extract archive
@@ -736,7 +748,7 @@
         - ufw
       state: absent
     become: true
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # urxvt plugins
@@ -1055,9 +1067,9 @@
     #        - containerd.io
     #    become: true
     #    when: is_docker_installed is failed
-  - name: add "{{ansible_user_id}}" into group docker
+  - name: add "{{ansible_facts['user_id']}}" into group docker
     user:
-      name: "{{ansible_user_id}}"
+      name: "{{ansible_facts['user_id']}}"
       groups: docker
       append: yes
     become: true
@@ -1196,9 +1208,9 @@
 # misc Settings
 #
   - name: zsh for login shell
-    user: name={{ansible_user_id}} shell=/bin/zsh
+    user: name={{ansible_facts['user_id']}} shell=/bin/zsh
     become: true
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # FireWall Settings
@@ -1244,17 +1256,17 @@
 #
   - name: Fonts for Default
     command: gsettings set org.cinnamon.desktop.interface font-name "{{ font }}"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Fonts for Desktop
     command: gsettings set org.nemo.desktop font "{{ font }}"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Fonts for Document
     command: gsettings set org.gnome.desktop.interface document-font-name "{{ font }}"
   - name: Fonts for monospace
     command: gsettings set org.gnome.desktop.interface monospace-font-name "{{ font_monospace }}"
   - name: Fonts for Window Titlebar
     command: gsettings set org.cinnamon.desktop.wm.preferences titlebar-font "{{ font_titlebar }}"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # pip
@@ -1305,7 +1317,7 @@
     when: avoid_some is failed
   - name: Add current user to libvirt and kvm groups
     user:
-      name: "{{ ansible_user_id }}"
+      name: "{{ ansible_facts['user_id'] }}"
       groups: libvirt,kvm
       append: true
     become: true
@@ -1400,7 +1412,7 @@
     file:
       path: /home/linuxbrew/.linuxbrew
       state: directory
-      owner: "{{ ansible_user_id }}"
+      owner: "{{ ansible_facts['user_id'] }}"
       mode: '0755'
     become: true
     when: not brew_prefix.stat.exists
