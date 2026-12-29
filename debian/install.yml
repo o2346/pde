@@ -13,7 +13,6 @@
     homebrew_packages:
       - name: transmission-cli
       - name: graphviz
-      - name: aws-sam-cli
       - name: arduino-cli
   become: no
   tasks:
@@ -66,7 +65,84 @@
 # [WORKED, But not tested as the task] Wireless Driver for broadcom BCM4360(macmini2014)
 #
 #https://forums.kali.org/showthread.php?25082-Broadcom-BCM43142&p=56071&viewfull=1#post56071
-  # Legacy Broadcom/Realtek out-of-tree DKMS paths deferred pending hardware verification.
+  - name: Ensure hardware detection tools are available
+    apt:
+      name:
+        - pciutils
+        - usbutils
+        - dmidecode
+      state: present
+      update_cache: yes
+    become: true
+  - name: wifi:BCM4360 - Check the device is present
+    shell: lspci | grep 'BCM4360'
+    register: is_BCM4360
+    changed_when: false
+    failed_when: false
+  - name: wifi:BCM4360 - Install kernel headers and Broadcom STA driver
+    apt:
+      name:
+        - "linux-headers-{{ ansible_kernel }}"
+        - broadcom-sta-dkms
+      state: present
+    when: is_BCM4360.rc == 0
+    become: true
+  # The packaged driver is activated on reboot; do not unload live network modules.
+
+#
+# Wireless Driver TP-Link AC600 wireless Realtek RTL8811AU [Archer T2U Nano]
+# The original aircrack-ng/rtl8812au driver is deprecated and has a reported
+# AC600 regression. Prefer the in-kernel rtw88 driver; use its upstream
+# backport only when the running kernel does not provide the module.
+#
+  - name: wifi:2357:011e - Check TP-Link AC600 is present
+    shell: lsusb | grep '2357:011e'
+    register: is_tplink_ac600
+    changed_when: false
+    failed_when: false
+  - name: wifi:2357:011e - Check in-kernel or installed rtw88 module
+    shell: modinfo rtw88_8821au || modinfo rtw_8821au
+    register: rtw88_available
+    changed_when: false
+    failed_when: false
+    when: is_tplink_ac600.rc == 0
+  - name: wifi:2357:011e - Install rtw88 backport when required
+    when:
+      - is_tplink_ac600.rc == 0
+      - rtw88_available.rc != 0
+    become: true
+    block:
+      - name: Install rtw88 DKMS build dependencies
+        apt:
+          name:
+            - dkms
+            - build-essential
+            - git
+            - "linux-headers-{{ ansible_kernel }}"
+          state: present
+      - name: Clone rtw88 upstream driver
+        git:
+          repo: https://github.com/lwfinger/rtw88.git
+          dest: /usr/local/src/rtw88
+          update: false
+      - name: Build rtw88 driver using DKMS
+        command: dkms install /usr/local/src/rtw88
+      - name: Install firmware for rtw88 backport
+        community.general.make:
+          chdir: /usr/local/src/rtw88
+          target: install_fw
+      - name: Install upstream rtw88 backport module configuration
+        copy:
+          remote_src: true
+          src: /usr/local/src/rtw88/rtw88.conf
+          dest: /etc/modprobe.d/rtw88.conf
+          mode: '0644'
+  - name: wifi:2357:011e - Ensure distribution firmware is installed
+    apt:
+      name: "{{ 'linux-firmware' if ansible_distribution in ['Linux Mint', 'Ubuntu'] else 'firmware-realtek' }}"
+      state: present
+    when: is_tplink_ac600.rc == 0 and rtw88_available.rc == 0
+    become: true
 
 #
 # xps13(9310)
@@ -612,15 +688,47 @@
         - npm
       state: present
     become: true
-    when: is_node_installed is failed
 
 #
 # AWS
 #
 #https://docs.aws.amazon.com/cli/latest/userguide/install-cliv2-linux.html
-  # AWS CLI v2 archive installer is intentionally deferred.
-  # It previously relied on unverified downloads and stale extraction state.
-
+  - name: AWS CLI v2 - Check installed version
+    command: aws --version
+    register: aws_cli_version
+    changed_when: false
+    failed_when: false
+  - name: AWS CLI v2 - Install from fresh vendor archive
+    become: true
+    when: aws_cli_version.rc != 0 or 'aws-cli/2.' not in (aws_cli_version.stdout ~ aws_cli_version.stderr)
+    block:
+      - name: AWS CLI v2 - Ensure archive extraction dependency
+        apt:
+          name: unzip
+          state: present
+      - name: AWS CLI v2 - Create temporary download directory
+        tempfile:
+          state: directory
+          prefix: pde-awscli-
+        register: aws_cli_tmp
+      - name: AWS CLI v2 - Download vendor archive
+        get_url:
+          url: "https://awscli.amazonaws.com/awscli-exe-linux-{{ ansible_architecture }}.zip"
+          dest: "{{ aws_cli_tmp.path }}/awscliv2.zip"
+          mode: '0600'
+      - name: AWS CLI v2 - Extract archive
+        unarchive:
+          src: "{{ aws_cli_tmp.path }}/awscliv2.zip"
+          dest: "{{ aws_cli_tmp.path }}"
+          remote_src: true
+      - name: AWS CLI v2 - Install
+        command: "{{ aws_cli_tmp.path }}/aws/install --update"
+    always:
+      - name: AWS CLI v2 - Remove temporary files
+        file:
+          path: "{{ aws_cli_tmp.path }}"
+          state: absent
+        when: aws_cli_tmp is defined and aws_cli_tmp.path is defined
 
   - name: uninstall packages
     apt:
@@ -752,7 +860,6 @@
           # https://askubuntu.com/questions/3865/how-to-find-and-delete-duplicate-files
         - nvme-cli #https://www.percona.com/blog/2017/02/09/using-nvme-command-line-tools-to-check-nvme-flash-health/
         - socat
-        - fastfetch
         - tsung
         - maven
         - asciidoc
@@ -761,6 +868,17 @@
         - ruby-asciidoctor-plantuml
         - ruby-asciidoctor-include-ext
     become: true
+  - name: Check distribution availability of fastfetch
+    command: apt-cache show fastfetch
+    register: fastfetch_package
+    changed_when: false
+    failed_when: false
+  - name: Install fastfetch from distribution repository when available
+    apt:
+      name: fastfetch
+      state: present
+    become: true
+    when: "fastfetch_package.rc == 0 and 'Package: fastfetch' in fastfetch_package.stdout"
   - name: Packages - Programming
     apt:
       state: latest
@@ -1146,13 +1264,24 @@
       name: pipx
       state: present
     become: true
+  - name: Ensure distribution-managed Python packaging tools
+    apt:
+      name:
+        - python3-pip
+        - python3-setuptools
+      state: present
+    become: true
+  - name: Inspect installed pipx applications
+    command: pipx list --json
+    register: pipx_installed
+    changed_when: false
   - name: Install Python CLI applications using pipx
     command: "pipx install {{ item }}"
     loop:
       - csvkit
       - uploadserver
-    register: pipx_cli_result
-    failed_when: pipx_cli_result.rc != 0 and 'already seems to be installed' not in pipx_cli_result.stderr
+      - mitmproxy
+    when: item not in (pipx_installed.stdout | from_json).venvs
 
 #https://laugh-labo.blogspot.com/2012/02/sitecustomizepy.html
 
@@ -1209,6 +1338,25 @@
       state: present
     become: true
     when: avoid_some is failed
+  - name: Preserve legacy PlantUML jar path
+    when: avoid_some is failed
+    become: true
+    block:
+      - name: Ensure legacy PlantUML directory
+        file:
+          path: /opt/plantuml
+          state: directory
+          mode: '0755'
+      - name: Check existing PlantUML jar
+        stat:
+          path: /opt/plantuml/plantuml.jar
+        register: plantuml_legacy_jar
+      - name: Link distribution PlantUML jar at original path
+        file:
+          src: /usr/share/plantuml/plantuml.jar
+          dest: /opt/plantuml/plantuml.jar
+          state: link
+        when: not plantuml_legacy_jar.stat.exists
 
 #
 # latex
@@ -1227,18 +1375,127 @@
 # https://linuxconfig.org/how-to-install-latex-on-ubuntu-20-04-focal-fossa-linux
 
 #
-# Android Studio
-# https://developer.android.com/studio/install
-# https://www.fosshub.com/Android-x86.html
+# brew (AWS SAM, Android Studio and Teams for Linux excluded by request)
 #
-  # Android Studio direct-download scraper deferred: upstream HTML is not an API.
+  - name: Homebrew - Check existing executable
+    stat:
+      path: /home/linuxbrew/.linuxbrew/bin/brew
+    register: brew_installed
+  - name: Homebrew - Prepare prerequisites
+    apt:
+      name:
+        - build-essential
+        - procps
+        - curl
+        - file
+        - git
+      state: present
+    become: true
+    when: not brew_installed.stat.exists
+  - name: Homebrew - Check prefix
+    stat:
+      path: /home/linuxbrew/.linuxbrew
+    register: brew_prefix
+  - name: Homebrew - Prepare writable prefix for initial installation
+    file:
+      path: /home/linuxbrew/.linuxbrew
+      state: directory
+      owner: "{{ ansible_user_id }}"
+      mode: '0755'
+    become: true
+    when: not brew_prefix.stat.exists
+  - name: Homebrew - Install as the provisioning user
+    shell: |
+      set -e
+      installer=$(mktemp)
+      trap 'rm -f "$installer"' EXIT
+      curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o "$installer"
+      /bin/bash "$installer"
+    args:
+      executable: /bin/bash
+      creates: /home/linuxbrew/.linuxbrew/bin/brew
+    environment:
+      NONINTERACTIVE: '1'
+    when: not brew_installed.stat.exists
+  - name: Homebrew - Install retained packages
+    community.general.homebrew:
+      name: "{{ (homebrew_packages | map(attribute='name') | list) + (['fastfetch'] if (fastfetch_package.rc != 0 or 'Package: fastfetch' not in fastfetch_package.stdout) else []) }}"
+      state: latest
+      path: /home/linuxbrew/.linuxbrew/bin
+      update_homebrew: true
+  - name: Homebrew - Upgrade installed packages
+    community.general.homebrew:
+      path: /home/linuxbrew/.linuxbrew/bin
+      upgrade_all: true
+  - name: Homebrew - Remove unused dependencies
+    command: /home/linuxbrew/.linuxbrew/bin/brew autoremove
 
+#
+# Brave
+#
+  - name: Brave - Check existing executable
+    command: which brave-browser
+    register: brave_prep
+    changed_when: false
+    failed_when: false
+  - name: Brave - Configure signed APT repository and install browser
+    become: true
+    when: brave_prep.rc != 0
+    block:
+      - name: Brave - Download archive keyring
+        get_url:
+          url: https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+          dest: /usr/share/keyrings/brave-browser-archive-keyring.gpg
+          mode: '0644'
+      - name: Brave - Download vendor APT source
+        get_url:
+          url: https://brave-browser-apt-release.s3.brave.com/brave-browser.sources
+          dest: /etc/apt/sources.list.d/brave-browser-release.sources
+          mode: '0644'
+      - name: Brave - Remove superseded legacy source
+        file:
+          path: /etc/apt/sources.list.d/brave-browser-release.list
+          state: absent
+      - name: Brave - Install package
+        apt:
+          name: brave-browser
+          state: present
+          update_cache: yes
 
 #
-# brew
+# Asciidoctor extensions
 #
-#https://docs.npmjs.com/updating-packages-downloaded-from-the-registry
-  # Linuxbrew maintenance deferred: Linuxbrew is not a base provisioning dependency.
+  - name: Ensure RubyGems is available
+    apt:
+      name: ruby
+      state: present
+    become: true
+  - name: Install Asciidoctor extensions
+    community.general.gem:
+      name: "{{ item }}"
+      state: present
+      user_install: true
+    loop:
+      - asciidoctor-diagram
+      - asciidoctor-diagram-plantuml
+
+#
+# Desktop notifications
+#
+  - name: Check available desktop settings schemas
+    command: gsettings list-schemas
+    register: desktop_schemas
+    changed_when: false
+    failed_when: false
+  - name: Suppress notifications, annoying
+    command: gsettings set org.gnome.desktop.notifications show-banners false
+    when: desktop_schemas.rc == 0 and 'org.gnome.desktop.notifications' in desktop_schemas.stdout_lines
+
+#
+# npm global packages upgrade
+#
+  - name: npm upgrade
+    command: npm update -g
 
 #
 # apt autoclean, autoremove
