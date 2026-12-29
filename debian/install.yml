@@ -77,13 +77,6 @@
 # full-upgrade
 #
   #https://www.kali.org/docs/general-use/updating-kali/
-  - name: To update Kali, first ensure that /etc/apt/sources.list is properly populated
-    lineinfile:
-      path: /etc/apt/sources.list
-      regexp: '^#deb-src http://http.kali.org/kali'
-      line: 'deb-src http://http.kali.org/kali kali-rolling main contrib non-free'
-    when: ansible_distribution == 'Kali GNU/Linux'
-    become: true
   - name: refer flag that indicates full-upgrade has been done
     command: ls /var/tmp/pde_is_full_upgraded
     register: is_full_upgraded
@@ -654,26 +647,14 @@
 # how to modify url
 # https://note.mu/junf/n/nc710a82cad00
 # TODO: not to upload local file, just replace urls
-  - name: apt source list
-    copy: >
-      src=./sources.list
-      dest=/etc/apt/sources.list
-      mode=0644
-    become: yes
-    when: ansible_distribution == 'Linux Mint'
+  # Preserve distribution-managed APT sources; bundled version pins obsolete Ubuntu focal.
 #https://www.kali.org/docs/general-use/kali-linux-sources-list-repositories/
 #
 
 #
 # sources.list for kali
 #
-  - name: sources.list
-    copy: >
-      src=./kali.sources.list
-      dest=/etc/apt/sources.list
-      mode=0644
-    become: true
-    when: ansible_distribution == 'Kali GNU/Linux'
+  # Preserve Kali-managed APT sources.
 
 #
 # fcitx mozc
@@ -873,7 +854,7 @@
       name:
         - htop
         - nkf
-        - keepassx
+        - keepassxc
         - wine
         - tig
         - whois
@@ -882,7 +863,7 @@
         - libnotify-bin
         - w3m
         - w3m-img
-        - pdftk
+        - pdftk-java
           #https://cromwell-intl.com/open-source/pdf-not-authorized.html
         # okular settings: space & shift+space for next/previous page, instead of scrolling up/down
         - okular
@@ -895,7 +876,7 @@
           # https://askubuntu.com/questions/3865/how-to-find-and-delete-duplicate-files
         - nvme-cli #https://www.percona.com/blog/2017/02/09/using-nvme-command-line-tools-to-check-nvme-flash-health/
         - socat
-        - neofetch
+        - fastfetch
         - tsung
         - maven
         - asciidoc
@@ -1329,24 +1310,16 @@
 #
 # pip
 #
-  - name: pip - install general packages
-    pip:
-      name:
-        - pip
-        - setuptools
-        - csvkit
-        - uploadserver
-    become: true
+  - name: Install Python CLI applications using pipx
+    command: "pipx install {{ item }}"
+    loop:
+      - csvkit
+      - uploadserver
+    register: pipx_cli_result
+    failed_when: pipx_cli_result.rc != 0 and 'already seems to be installed' not in pipx_cli_result.stderr
 
 #https://laugh-labo.blogspot.com/2012/02/sitecustomizepy.html
-  - name: sitecustomize.py
-    blockinfile:
-      dest: /etc/python2.7/sitecustomize.py
-      insertafter: '^# install the apport exception handler if available'
-      content: |
-        import sys
-        sys.setdefaultencoding('utf-8')
-    become: true
+
 
   - name: kvm install packages
     apt:
@@ -1571,12 +1544,13 @@
 #
 # gem install asciidoc extentions
 #
-- name: Install latest available version of asciidoc plugins
-  gem:
-    name:
+  - name: Install Asciidoctor extensions
+    community.general.gem:
+      name: "{{ item }}"
+      state: present
+    loop:
       - asciidoctor-diagram
       - asciidoctor-diagram-plantuml
-    state: latest
       #sudo apt install -y asciidoc asciidoc-common asciidoctor ruby-asciidoctor-plantuml ruby-asciidoctor-include-ext%
       #sudo gem install asciidoctor-diagram-plantuml asciidoctor-diagram
       #asciidoctor -r asciidoctor-diagram /tmp/uml.adoc
@@ -1592,9 +1566,6 @@
 # pip all packages upgrade
 #
 #https://www.activestate.com/resources/quick-reads/how-to-update-all-python-packages/
-  - name: pip upgrade
-    command: "pip install --upgrade pip"
-    ignore_errors: true
 
 #
 # npm all packages upgrade
