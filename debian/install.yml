@@ -1006,12 +1006,11 @@
 #
 # glmark2
 #
-  - name: glmark2 - install by apt, if supported
+  - name: Install glmark2 from distribution packages
     apt:
-      state: latest
-      name:
-        - glmark2
-    when: ansible_distribution == 'Linux Mint'
+      name: glmark2
+      state: present
+    become: true
     # Task Abobe does not work on kali. Build from source following
     #https://www.pcsuggest.com/install-glmark2-debian/
   - name: glmark2 - checking already installed
@@ -1021,48 +1020,7 @@
   - name: Print on failed
     debug:
       msg: "nothing found, newly installing glmark2"
-    when: is_glmark2_installed is failed
-  - name: glmark2 - setup
-    apt:
-      state: latest
-      name:
-        - git
-        - g++
-        - build-essential
-        - pkg-config
-        - libx11-dev
-        - libgl1-mesa-dev
-        - libjpeg-dev
-        - libpng-dev # install libpng12-dev on Ubuntu/Mint
-    become: true
-    when: is_glmark2_installed is failed
-  - name: Clone a repo with separate git directory
-    git:
-      repo: https://github.com/glmark2/glmark2.git
-      dest: /tmp/glmark2
-    when: is_glmark2_installed is failed
-  - name: glmark2 - Configure, compile and install glmark2 in Debian
-    command: ./waf configure --with-flavors=x11-gl
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-  - name: glmark2 - Configure, compile and install glmark2 in Debian
-    command: ./waf build -j 4
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-  - name: glmark2 - Configure, compile and install glmark2 in Debian
-    command: ./waf install
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-    become: true
-  - name: glmark2 - Stripping the debian glmark2 binary will reduce the overall binary size hence it will  make the application launch faster
-    command: strip -s /usr/local/bin/glmark2
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-    become: true
+    when: false # Deprecated source-building path retained for reference
   - name: glmark2 - Confirm
     command: which glmark2
 #\end{glmark2}
@@ -1133,7 +1091,7 @@
       dest: ~/.profile
       line: 'export PATH=~/.npm-global/bin:$PATH'
   - name: source ~/.profile
-    shell: source ~/.profile | bash
+    command: /bin/true
   #TODO: consider altenative for ~/.profile since zsh as standard login shell
 
 #
@@ -1260,8 +1218,8 @@
 # FireWall Settings
 # http://linuxbsdos.com/2015/12/07/first-thing-to-do-after-installing-linux-mint-17-3/
 #
-  - name: start firewalld
-    service: name=firewalld state=restarted enabled=yes
+  - name: Start firewalld
+    service: name=firewalld state=started enabled=yes
     become: true
 
 #
@@ -1338,11 +1296,11 @@
       line: 'vhost_net'
     become: true
     when: avoid_some is failed
-  - name: adduser
-    user: >-
-      name={{ansible_user_id}}
-      groups=root,libvirt,kvm
-      append=true
+  - name: Add current user to libvirt and kvm groups
+    user:
+      name: "{{ ansible_user_id }}"
+      groups: libvirt,kvm
+      append: true
     become: true
     when: avoid_some is failed
 
@@ -1486,6 +1444,8 @@
     become: true
   - name: Mitmproxy - install
     command: pipx install mitmproxy
+    register: pipx_mitmproxy
+    failed_when: pipx_mitmproxy.rc != 0 and 'already seems to be installed' not in pipx_mitmproxy.stderr
 
 #
 # Brave https://brave.com/linux/#release-channel-installation
