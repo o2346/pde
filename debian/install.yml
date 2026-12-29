@@ -8,6 +8,7 @@
     font: 'MigMix 1M 16'
     font_monospace: 'Ricty Diminished Regular 15'
     font_titlebar: 'Migu 2M Bold 14'
+    kali_apt_mirror: https://ftp.yz.yamagata-u.ac.jp/pub/linux/kali/
       # font_good_for_terminal: Migu 1M Regular # just memo
       # http://malkalech.com/urxvt_terminal_emulator
     homebrew_packages:
@@ -34,6 +35,31 @@
   - name: Print how re-run playbook for handy
     debug:
       msg: "ansible-playbook {{playbook_dir}}/install.yml --connection=local --extra-vars 'ansible_sudo_pass=UNDEFINED'"
+
+  - name: Select a direct Kali APT mirror before package installation
+    when: ansible_facts['distribution'] in ['Kali', 'Kali GNU/Linux']
+    become: true
+    block:
+      - name: Locate Kali APT source files
+        stat:
+          path: "{{ item }}"
+        loop:
+          - /etc/apt/sources.list.d/kali.sources
+          - /etc/apt/sources.list
+        register: kali_source_files
+      - name: Bypass Kali mirror redirector and problematic JAIST mirror
+        replace:
+          path: "{{ item.item }}"
+          regexp: '^([ \t]*(?:URIs:[ \t]+|deb(?:-src)?[ \t]+(?:\[[^\]\r\n]+\][ \t]+)?))https?://(?:http\.kali\.org/kali|ftp\.jaist\.ac\.jp/pub/Linux/kali|ftp\.yz\.yamagata-u\.ac\.jp/pub/linux/kali)/?(?=[ \t\r\n]|$)'
+          replace: "\\g<1>{{ kali_apt_mirror | regex_replace('/+$', '') }}/"
+          backup: true
+        loop: "{{ kali_source_files.results }}"
+        when: item.stat.exists
+        register: kali_mirror_changes
+      - name: Refresh APT cache following Kali mirror change
+        apt:
+          update_cache: true
+        when: kali_mirror_changes.changed
 #\end{fundamental}
 
 #
@@ -643,7 +669,7 @@
 #
 # sources.list for kali
 #
-  # Preserve Kali-managed APT sources.
+  # Kali mirror selection is handled above; keep the other repository settings.
 
 #
 # fcitx mozc
