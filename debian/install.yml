@@ -1011,16 +1011,10 @@
       name: glmark2
       state: present
     become: true
-    # Task Abobe does not work on kali. Build from source following
-    #https://www.pcsuggest.com/install-glmark2-debian/
   - name: glmark2 - checking already installed
     command: which glmark2
     register: is_glmark2_installed
     ignore_errors: true
-  - name: Print on failed
-    debug:
-      msg: "nothing found, newly installing glmark2"
-    when: false # Deprecated source-building path retained for reference
   - name: glmark2 - Confirm
     command: which glmark2
 #\end{glmark2}
@@ -1309,6 +1303,7 @@
     file:
       path: ~/.w3m
       state: directory
+      mode: '0755'
 
 # remove screen reader
 # https://askubuntu.com/questions/278693/how-do-i-stop-orca-screen-reader
