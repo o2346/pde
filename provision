@@ -1,8 +1,13 @@
 #!/bin/bash
 
 whatplatform () {
-  cat /etc/issue | grep -i 'mint' > /dev/null && echo debian && return 0
-  cat /etc/issue | grep -i 'kali' > /dev/null && echo debian && return 0
+  if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    case "${ID:-} ${ID_LIKE:-}" in
+      *debian*|*ubuntu*|*linuxmint*|*kali*) echo debian; return 0 ;;
+    esac
+  fi
+  cat /etc/issue | grep -iqE 'mint|kali|debian|ubuntu' && echo debian && return 0
 
   if [ "$(uname)" = "Darwin" ]; then
     # Do something under Mac OS X platform
@@ -57,9 +62,7 @@ preinstall_apt() {
     #It causes error later apt update in kali
     #sudo apt-add-repository ppa:ansible/ansible
 
-    sudo apt search ansible | grep ansible || sudo apt update
-    sudo apt install -y ansible
-    sudo chown -R -v $USER ~/.ansible
+    sudo apt update && sudo apt install -y ansible || return 1
   fi
 
   which git || sudo apt install -y git
@@ -126,7 +129,11 @@ echo "$USER"
 
 #for testing local repo for handy: ln -s ~/Documents/pde /tmp/pde
 
-preinstall
+preinstall || exit 1
+if [ -z "$OSDIR" ]; then
+  echo 'Unsupported operating system' >&2
+  exit 1
+fi
 cd /tmp || exit 1
 if [ -d /tmp/pde/.git ]; then
   git -C /tmp/pde fetch origin || exit 1
