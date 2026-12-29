@@ -221,7 +221,8 @@
         *
 
         [main]
-        leftmeta = layer(fn)
+        leftcontrol = layer(fn)
+        rightcontrol = esc
 
         [fn]
         grave = esc
@@ -248,6 +249,9 @@
       state: "{{ 'restarted' if keyd_config.changed else 'started' }}"
     become: true
     when: is_xps13 is succeeded
+    #sudo systemctl restart keyd
+    #systemctl status keyd --no-pager
+
 #pm-suspend/pm-utils
 #https://www.reddit.com/r/linuxhardware/comments/nhl63r/dell_xps_13_9310_suspended_battery_drain/
 #https://unix.stackexchange.com/questions/128068/changing-systemd-handlelidswitch-setting-during-run-time
