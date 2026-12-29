@@ -941,6 +941,13 @@
         - adb
         - sshuttle
     become: true
+  - name: Check distribution availability of xsane
+    command: apt-cache policy xsane
+    environment:
+      LC_ALL: C
+    register: xsane_policy
+    changed_when: false
+    failed_when: false
   - name: Packages - Multimedia
     apt:
       state: latest
@@ -965,7 +972,7 @@
           #- glxgears
         - gimp
         - exiftool
-        - xsane
+        - "{{ 'xsane' if xsane_policy.rc == 0 and 'Candidate:' in xsane_policy.stdout and 'Candidate: (none)' not in xsane_policy.stdout else 'simple-scan' }}"
         - inkscape
         - mediainfo
         - mirage
