@@ -1271,6 +1271,11 @@
 #
 # pip
 #
+  - name: Ensure pipx for Python CLI applications
+    apt:
+      name: pipx
+      state: present
+    become: true
   - name: Install Python CLI applications using pipx
     command: "pipx install {{ item }}"
     loop:
