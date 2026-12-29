@@ -832,7 +832,14 @@
         - fonts-ricty-diminished
         - fonts-migmix
         - fonts-takao
-        - fonts-noto  # sans mono cjk jp regular for terminal
+        - fonts-noto-core  # retain Noto components except fonts-noto-cjk-extra
+        - fonts-noto-cjk
+        - fonts-noto-color-emoji
+        - fonts-noto-extra
+        - fonts-noto-mono
+        - fonts-noto-ui-core
+        - fonts-noto-ui-extra
+        - fonts-noto-unhinted
         - fonts-vlgothic # regular may be nice for teminal
         - fonts-ipaexfont
         - fonts-ipafont
