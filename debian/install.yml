@@ -273,8 +273,14 @@
     ignore_errors: true
   - name: bluetooth - Print on succeeded
     debug:
-      msg: "nothing found, newly installing bluetooth"
+      msg: "Bluetooth hardware detected"
     when: is_bluetooth_attatched is succeeded
+  - name: bluetooth - Ensure BlueZ is installed
+    apt:
+      name: bluez
+      state: present
+    when: is_bluetooth_attatched is succeeded
+    become: true
   - name: bluetooth - Make sure a service is running
     systemd:
       state: started
@@ -458,7 +464,7 @@
 #On kali GUI, it accepts 'Japan' though
 #https://docs.ansible.com/ansible/2.3/timezone_module.html
   - name: set timezone to Asia/Tokyo
-    timezone:
+    community.general.timezone:
       name: Asia/Tokyo
     become: yes
 
