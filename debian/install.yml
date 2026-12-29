@@ -1341,12 +1341,7 @@
 # brew
 #
 #https://docs.npmjs.com/updating-packages-downloaded-from-the-registry
-  - name: brew
-    command: /home/linuxbrew/.linuxbrew/bin/brew update
-  - name: brew
-    command: /home/linuxbrew/.linuxbrew/bin/brew upgrade
-  - name: brew
-    command: /home/linuxbrew/.linuxbrew/bin/brew autoremove
+  # Linuxbrew maintenance deferred: Linuxbrew is not a base provisioning dependency.
 
 #
 # apt autoclean, autoremove
