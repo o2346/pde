@@ -1504,6 +1504,7 @@
     community.general.gem:
       name: "{{ item }}"
       state: present
+      user_install: true
     loop:
       - asciidoctor-diagram
       - asciidoctor-diagram-plantuml
