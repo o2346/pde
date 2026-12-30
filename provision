@@ -1,8 +1,13 @@
 #!/bin/bash
 
 whatplatform () {
-  cat /etc/issue | grep -i 'mint' > /dev/null && echo debian && return 0
-  cat /etc/issue | grep -i 'kali' > /dev/null && echo debian && return 0
+  if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    case "${ID:-} ${ID_LIKE:-}" in
+      *debian*|*ubuntu*|*linuxmint*|*kali*) echo debian; return 0 ;;
+    esac
+  fi
+  cat /etc/issue | grep -iqE 'mint|kali|debian|ubuntu' && echo debian && return 0
 
   if [ "$(uname)" = "Darwin" ]; then
     # Do something under Mac OS X platform
@@ -43,7 +48,7 @@ vmopt() {
 
 preinstall_apt() {
 
-  if [ -z `which ansible` ]; then
+  if ! command -v ansible-playbook >/dev/null 2>&1; then
     #export DEBIAN_FRONTEND=noninteractive
     #sudo apt update                       &&
     #sudo apt                               \
@@ -57,13 +62,11 @@ preinstall_apt() {
     #It causes error later apt update in kali
     #sudo apt-add-repository ppa:ansible/ansible
 
-    sudo apt search ansible | grep ansible || sudo apt update
-    sudo apt install -y ansible
-    sudo chown -R -v $USER ~/.ansible
+    sudo apt update && sudo apt install -y ansible || return 1
   fi
 
-  which git || sudo apt install -y git
-  which bc || sudo apt install -y bc
+  command -v git >/dev/null 2>&1 || sudo apt install -y git || return 1
+  command -v bc >/dev/null 2>&1 || sudo apt install -y bc || return 1
 
 }
 
@@ -126,13 +129,21 @@ echo "$USER"
 
 #for testing local repo for handy: ln -s ~/Documents/pde /tmp/pde
 
-preinstall
-cd /tmp
-test -d /tmp/pde || git clone https://github.com/o2346/pde
-cd /tmp/pde
-playbook="$(realpath $PWD/$OSDIR/install.yml)"
+preinstall || exit 1
+if [ -z "$OSDIR" ]; then
+  echo 'Unsupported operating system' >&2
+  exit 1
+fi
+cd /tmp || exit 1
+if [ -d /tmp/pde/.git ]; then
+  git -C /tmp/pde fetch origin || exit 1
+else
+  git clone https://github.com/o2346/pde /tmp/pde || exit 1
+fi
+cd /tmp/pde || exit 1
 branch=master
 check=''
+playbook=''
 
 while getopts "dep:CS" OPT ; do
   case $OPT in
@@ -141,12 +152,11 @@ while getopts "dep:CS" OPT ; do
         ;;
     e)
         branch=develop
-        playbook="$(realpath $OSDIR/exam.yml)"
+        playbook="/tmp/pde/$OSDIR/exam.yml"
         ;;
     p)
         branch=develop
-        playbook="$(dirname $(mktemp -u))/partial.yml"
-        cat ./$OSDIR/install.yml | ./$OSDIR/partialize.sh $OPTARG > $playbook
+        partial_section="$OPTARG"
         ;;
     S)
         syntax_check_only=0
@@ -167,27 +177,20 @@ while getopts "dep:CS" OPT ; do
   esac
 done
 
-ansible-playbook $playbook --syntax-check || exit 1
+# Select the intended revision before examining the playbook.
+git checkout "$branch" || exit 1
+git pull --ff-only origin "$branch" || exit 1
+if [ -z "$playbook" ]; then
+  playbook="/tmp/pde/$OSDIR/install.yml"
+fi
+if [ -n "$partial_section" ]; then
+  playbook="/tmp/pde/$OSDIR/partial.generated.yml"
+  "./$OSDIR/partialize.sh" "$partial_section" < "$OSDIR/install.yml" > "$playbook" || exit 1
+fi
+ansible-playbook "$playbook" --syntax-check || exit 1
 if [ "$syntax_check_only" = 0 ]; then
-  cat $playbook
+  cat "$playbook"
   exit $?
 fi
-
-echo $check
-
-if [ "$#" = 0 ]; then
-  echo "Provisioning by master branch" >&2
-  git checkout master
-  git pull --ff-only
-  cd /tmp/pde/$OSDIR
-  ansible-playbook $check install.yml -kK --connection=local
-  exit $?
-else
-  echo "Provisioning by $branch branch" >&2
-  echo $playbook
-  git checkout $branch
-  git pull --ff-only
-  cd /tmp/pde/$OSDIR
-  ansible-playbook $check $playbook -kK --connection=local
-  exit $?
-fi
+cd "/tmp/pde/$OSDIR" || exit 1
+ansible-playbook $check "$playbook" -K --connection=local

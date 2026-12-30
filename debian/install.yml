@@ -8,13 +8,13 @@
     font: 'MigMix 1M 16'
     font_monospace: 'Ricty Diminished Regular 15'
     font_titlebar: 'Migu 2M Bold 14'
+    kali_apt_mirror: https://ftp.yz.yamagata-u.ac.jp/pub/linux/kali/
       # font_good_for_terminal: Migu 1M Regular # just memo
       # http://malkalech.com/urxvt_terminal_emulator
     homebrew_packages:
       - name: transmission-cli
       - name: graphviz
-        #https://graphviz.org/download/
-      - name: aws-sam-cli
+      - name: arduino-cli
   become: no
   tasks:
 
@@ -30,11 +30,36 @@
 
   - name: Print ansible_distribution
     debug:
-      msg: "{{ ansible_distribution }}"
+      msg: "{{ ansible_facts['distribution'] }}"
 
   - name: Print how re-run playbook for handy
     debug:
       msg: "ansible-playbook {{playbook_dir}}/install.yml --connection=local --extra-vars 'ansible_sudo_pass=UNDEFINED'"
+
+  - name: Select a direct Kali APT mirror before package installation
+    when: ansible_facts['distribution'] in ['Kali', 'Kali GNU/Linux']
+    become: true
+    block:
+      - name: Locate Kali APT source files
+        stat:
+          path: "{{ item }}"
+        loop:
+          - /etc/apt/sources.list.d/kali.sources
+          - /etc/apt/sources.list
+        register: kali_source_files
+      - name: Bypass Kali mirror redirector and problematic JAIST mirror
+        replace:
+          path: "{{ item.item }}"
+          regexp: '^([ \t]*(?:URIs:[ \t]+|deb(?:-src)?[ \t]+(?:\[[^\]\r\n]+\][ \t]+)?))https?://(?:http\.kali\.org/kali|ftp\.jaist\.ac\.jp/pub/Linux/kali|ftp\.yz\.yamagata-u\.ac\.jp/pub/linux/kali)/?(?=[ \t\r\n]|$)'
+          replace: "\\g<1>{{ kali_apt_mirror | regex_replace('/+$', '') }}/"
+          backup: true
+        loop: "{{ kali_source_files.results }}"
+        when: item.stat.exists
+        register: kali_mirror_changes
+      - name: Refresh APT cache following Kali mirror change
+        apt:
+          update_cache: true
+        when: kali_mirror_changes.changed
 #\end{fundamental}
 
 #
@@ -59,114 +84,91 @@
 #
 # dist-upgrade
 #
-  - name: refer flag that indicates dist-upgrade has been done
-    command: ls /var/tmp/pde_is_dist_upgraded
-    register: is_dist_upgraded
-    ignore_errors: true
-  - name: dist-upgrade - Update all packages to the latest version
-    apt:
-      upgrade: dist
-      update_cache: yes
-    become: true
-    when: is_dist_upgraded is failed
-  - name: Settle flag it has been done
-    command: touch /var/tmp/pde_is_dist_upgraded
-    become: true
-
-#
-# full-upgrade
-#
-  #https://www.kali.org/docs/general-use/updating-kali/
-  - name: To update Kali, first ensure that /etc/apt/sources.list is properly populated
-    lineinfile:
-      path: /etc/apt/sources.list
-      regexp: '^#deb-src http://http.kali.org/kali'
-      line: 'deb-src http://http.kali.org/kali kali-rolling main contrib non-free'
-    when: ansible_distribution == 'Kali GNU/Linux'
-    become: true
-  - name: refer flag that indicates full-upgrade has been done
-    command: ls /var/tmp/pde_is_full_upgraded
-    register: is_full_upgraded
-    ignore_errors: true
-  - name: full-upgrade
-    apt:
-      upgrade: full
-      update_cache: yes
-    become: true
-    when: is_full_upgraded is failed
-  - name: Settle flag it has been done
-    command: touch /var/tmp/pde_is_full_upgraded
-    become: true
+  # OS update is intentionally performed before provisioning; avoid duplicate full upgrades.
 
 #\begin{device.wireless}
 #
 # [WORKED, But not tested as the task] Wireless Driver for broadcom BCM4360(macmini2014)
 #
 #https://forums.kali.org/showthread.php?25082-Broadcom-BCM43142&p=56071&viewfull=1#post56071
+  - name: Ensure hardware detection tools are available
+    apt:
+      name:
+        - pciutils
+        - usbutils
+        - dmidecode
+      state: present
+      update_cache: yes
+    become: true
   - name: wifi:BCM4360 - Check the device is present
     shell: lspci | grep 'BCM4360'
     register: is_BCM4360
-    ignore_errors: true
-  - name: wifi:BCM4360 - Install the relevant/latest linux-image, linux-headers and broadcom-sta-dkms packages
-    shell: apt-get install -y linux-image-$(uname -r|sed 's,[^-]*-[^-]*-,,') linux-headers-$(uname -r|sed 's,[^-]*-[^-]*-,,') broadcom-sta-dkms
-    when: is_BCM4360 is succeeded
+    changed_when: false
+    failed_when: false
+  - name: wifi:BCM4360 - Install kernel headers and Broadcom STA driver
+    apt:
+      name:
+        - "linux-headers-{{ ansible_facts['kernel'] }}"
+        - broadcom-sta-dkms
+      state: present
+    when: is_BCM4360.rc == 0
     become: true
-  - name: wifi:BCM4360 - Unload conflicting modules
-    shell: modprobe -r b44 b43 b43legacy ssb brcmsmac bcma
-    when: is_BCM4360 is succeeded
-    become: true
-  - name: wifi:BCM4360 - Load the wl module
-    shell: modprobe wl
-    when: is_BCM4360 is succeeded
-    become: true
-#
-#
-#https://www.linuxquestions.org/questions/linux-newbie-8/kali-linux-%7C-no-wifi-%7C-macbook-%7C-bcm-4360-a-4175573495/
-#https://www.google.co.jp/search?num=24&safe=off&hl=en&ei=vlb1X5DjK7L09AP15ZPgCA&q=kali+linux+Broadcom+BCM4360+wireless+rev+03
+  # The packaged driver is activated on reboot; do not unload live network modules.
 
 #
 # Wireless Driver TP-Link AC600 wireless Realtek RTL8811AU [Archer T2U Nano]
+# The original aircrack-ng/rtl8812au driver is deprecated and has a reported
+# AC600 regression. Prefer the in-kernel rtw88 driver; use its upstream
+# backport only when the running kernel does not provide the module.
 #
-# https://github.com/aircrack-ng/rtl8812au
-# sudo apt install -y dkms && git clone https://github.com/aircrack-ng/rtl8812au  && cd rtl8812au && sudo make dkms_install
-#
-  - name: wifi:2357:011e - Check TP-Link AC600 wireless Realtek RTL8811AU [Archer T2U Nano]
+  - name: wifi:2357:011e - Check TP-Link AC600 is present
     shell: lsusb | grep '2357:011e'
     register: is_tplink_ac600
-    ignore_errors: true
-  - name: wifi:2357:011e - Clone a repo with separate git directory
-    git:
-      repo: https://github.com/aircrack-ng/rtl8812au.git
-      dest: /usr/local/src/rtl8812au
-    when: is_tplink_ac600 is succeeded
-  - name: wifi:2357:011e - install dependencies
+    changed_when: false
+    failed_when: false
+  - name: wifi:2357:011e - Check in-kernel or installed rtw88 module
+    shell: modinfo rtw88_8821au || modinfo rtw_8821au
+    register: rtw88_available
+    changed_when: false
+    failed_when: false
+    when: is_tplink_ac600.rc == 0
+  - name: wifi:2357:011e - Install rtw88 backport when required
+    when:
+      - is_tplink_ac600.rc == 0
+      - rtw88_available.rc != 0
+    become: true
+    block:
+      - name: Install rtw88 DKMS build dependencies
+        apt:
+          name:
+            - dkms
+            - build-essential
+            - git
+            - "linux-headers-{{ ansible_facts['kernel'] }}"
+          state: present
+      - name: Clone rtw88 upstream driver
+        git:
+          repo: https://github.com/lwfinger/rtw88.git
+          dest: /usr/local/src/rtw88
+          update: false
+      - name: Build rtw88 driver using DKMS
+        command: dkms install /usr/local/src/rtw88
+      - name: Install firmware for rtw88 backport
+        community.general.make:
+          chdir: /usr/local/src/rtw88
+          target: install_fw
+      - name: Install upstream rtw88 backport module configuration
+        copy:
+          remote_src: true
+          src: /usr/local/src/rtw88/rtw88.conf
+          dest: /etc/modprobe.d/rtw88.conf
+          mode: '0644'
+  - name: wifi:2357:011e - Ensure distribution firmware is installed
     apt:
-      name:
-        - dkms
-      state: latest
+      name: "{{ 'linux-firmware' if ansible_facts['distribution'] in ['Linux Mint', 'Ubuntu'] else 'firmware-realtek' }}"
+      state: present
+    when: is_tplink_ac600.rc == 0 and rtw88_available.rc == 0
     become: true
-    when: is_tplink_ac600 is succeeded
-  - name: wifi:2357:011e - dkms_remove, no matter the one has been installed or not
-    make:
-      chdir: /usr/local/src/rtl8812au
-      target: dkms_remove
-    when: is_tplink_ac600 is succeeded
-    ignore_errors: true
-    become: true
-  - name: wifi:2357:011e - Build target with a custom Makefile, may take some time..
-    make:
-      chdir: /usr/local/src/rtl8812au
-      target: dkms_install
-    when: is_tplink_ac600 is succeeded
-    become: true
-# https://linux-hardware.org/index.php?id=usb:2357-011e
-# https://www.google.com/search?q=IPERF3
-# https://www.google.co.jp/search?num=24&safe=off&hl=en&ei=zr32X52GNcyDtQa0xJHICg&q=2357%3A011e+TP-Link+AC600+wireless+Realtek+RTL8811AU
-# https://www.amazon.co.jp/s?k=wifi+usb+linux&ref=nb_sb_noss
-#TP-Link Archer T2U Nano WiFi Wireless LAN Subway AC600 433Mbps + 200Mbps Compatible with Windows and Mac OS Nano Design, Dual Band
-##
-#└─$ lsusb | grep wireless
-#Bus 002 Device 003: ID 2357:011e TP-Link AC600 wireless Realtek RTL8811AU [Archer T2U Nano]
 
 #
 # xps13(9310)
@@ -194,10 +196,6 @@
     become: true
     when: is_xps13_9310 is succeeded
   - name: overwrite capslock as ctrl key
-    command: /usr/bin/setxkbmap -option "ctrl:nocaps"
-    become: true
-    when: is_xps13 is succeeded
-  - name: overwrite capslock as ctrl key
     lineinfile:
       dest: /etc/default/keyboard
       regexp: "^XKBOPTIONS="
@@ -205,6 +203,59 @@
       state: present
     become: true
     when: is_xps13 is succeeded
+
+  - name: install keyd
+    apt:
+      name: keyd
+      state: present
+    become: true
+    when: is_xps13 is succeeded
+  - name: Ensure keyd configuration directory exists
+    file:
+      path: /etc/keyd
+      state: directory
+      mode: '0755'
+    become: true
+    when: is_xps13 is succeeded
+  - name: configure mechanical function key layer
+    copy:
+      dest: /etc/keyd/default.conf
+      mode: '0644'
+      content: |
+        [ids]
+        *
+
+        [main]
+        leftcontrol = layer(fn)
+        rightcontrol = esc
+
+        [fn]
+        grave = esc
+        1 = f1
+        2 = f2
+        3 = f3
+        4 = f4
+        5 = f5
+        6 = f6
+        7 = f7
+        8 = f8
+        9 = f9
+        0 = f10
+        minus = f11
+        equal = f12
+        backspace = delete
+    become: true
+    when: is_xps13 is succeeded
+    register: keyd_config
+  - name: enable and start keyd
+    systemd:
+      name: keyd
+      enabled: true
+      state: "{{ 'restarted' if keyd_config.changed else 'started' }}"
+    become: true
+    when: is_xps13 is succeeded
+    #sudo systemctl restart keyd
+    #systemctl status keyd --no-pager
 
 #pm-suspend/pm-utils
 #https://www.reddit.com/r/linuxhardware/comments/nhl63r/dell_xps_13_9310_suspended_battery_drain/
@@ -234,8 +285,14 @@
     ignore_errors: true
   - name: bluetooth - Print on succeeded
     debug:
-      msg: "nothing found, newly installing bluetooth"
+      msg: "Bluetooth hardware detected"
     when: is_bluetooth_attatched is succeeded
+  - name: bluetooth - Ensure BlueZ is installed
+    apt:
+      name: bluez
+      state: present
+    when: is_bluetooth_attatched is succeeded
+    become: true
   - name: bluetooth - Make sure a service is running
     systemd:
       state: started
@@ -269,7 +326,7 @@
     file:
       path: ~/.hushlogin
       state: touch
-    when: ansible_distribution == 'Kali GNU/Linux'
+    when: ansible_facts['distribution'] in ['Kali', 'Kali GNU/Linux']
 #https://raymii.org/s/tutorials/Ansible_-_Only_if_on_specific_distribution_or_distribution_version.html
 
 #
@@ -280,25 +337,12 @@
 #- name: disable service network-manager
 #   service: name=network-manager state=stopped enabled=no
 #   become: true
-  - name: add "{{ansible_user_id}}" into group netdev
+  - name: add "{{ansible_facts['user_id']}}" into group netdev
     user:
-      name: "{{ansible_user_id}}"
+      name: "{{ansible_facts['user_id']}}"
       groups: netdev
       append: yes
     become: true
-    #https://devconnected.com/how-to-list-users-and-groups-on-linux/
-      #  - name: install package wicd
-      #    apt: name={{ item }} update_cache=yes state=latest
-      #    with_items:
-      #      - wicd
-      #    become: true
-      #    when: not ansible_check_mode
-      ##
-      ## wicd Settings
-      ##
-      #  - name: start wicd
-      #    service: name=wicd state=running enabled=yes
-      #    become: true
 
 #
 # ntp
@@ -338,7 +382,7 @@
         - build-essential
       state: latest
     become: true
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: clone stderred
     git:
       repo: https://github.com/sickill/stderred
@@ -350,11 +394,6 @@
     args:
       chdir: /opt/stderred
     become: true
-    #if https://www.google.co.jp/search?num=24&safe=off&hl=en&ei=AdvuX9ZUi_rAA6b3obgN&q=%22stderred%22+from+LD_PRELOAD+cannot+be+preloaded
-    #ERROR: ld.so: object '/home/uuuu/tmp/stderred/lib/libstderred.so' from LD_PRELOAD cannot be preloaded (wrong ELF class: ELFCLASS32): ignored.
-    # then issue following command
-    #cd /opt/stderred && sudo make clean && make
-    #Occured on Mint 20
 
 #
 # Dotfiles
@@ -411,72 +450,25 @@
 #https://forums.linuxmint.com/viewtopic.php?p=1654109&sid=5e50071802f97b4131481bcc718cc484#p1654109
 #https://www.google.co.jp/search?safe=off&num=24&hl=en&q=graphic+low+paformance+linux+mint
 #If it is on nvidia card, open Driver Manager, switch to proprietary 445, reboot again.
-  - name: Get rid of old driver causes problem
-    command: apt remove -y xserver-xorg-video-intel
-    become: true
 
 #
 # Desktop Themes
 #
-#  - name: create ~/.themes directory if it doesn't exist
-#    file:
-#      path: ~/.themes
-#      state: directory
-#      mode: 0755
-#  - name: desktop themes
-#    unarchive: src={{ item }} dest=~/.themes copy=no
-#    with_items:
-#      # they likely renewed the site https://cinnamon-spices.linuxmint.com/themes
-#      # BlackMint
-#      - https://cinnamon-spices.linuxmint.com/uploads/themes/IQ3Q-WIFH-A9V3.zip
-#      # Hacktivist 1.4
-#      # Mint-X-Dark
-#      # mint-x-mod
-#      # Mint-Y-Gray
-#      # Mint-Y-Yltra-Dark
-#      # Mint Y Dark Blue
-#      # Modern Mint Dark 1
   - name: Theme - Window borders
     command: gsettings set org.cinnamon.desktop.wm.preferences theme "Mint-Y-Dark"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Icons
     command: gsettings set org.cinnamon.desktop.interface icon-theme "Mint-Y"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Controls
     command: gsettings set org.cinnamon.desktop.interface gtk-theme "Adwaita-dark"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Mouse Pointer
     command: gsettings set org.cinnamon.desktop.interface cursor-theme "Adwaita"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Theme - Desktop
     command: gsettings set org.cinnamon.theme name "Mint-Y-Dark-Blue"
-    when: ansible_distribution == 'Linux Mint'
-      #  - name: list themes
-      #    command: ls ~/.themes
-      #    register: themes
-##
-## Desktop Themes
-##
-#  - name: debug result var
-#    debug: var=themes
-#  - name: font size
-#    replace: >-
-#      dest='~/.themes/{{ item }}/cinnamon/cinnamon.css'
-#      regexp='font-size.+$'
-#      replace='font-size: 12pt;'
-#    with_items: " {{themes.stdout_lines}} "
-#    when: not ansible_check_mode
-#  - name: font family
-#    replace: >-
-#      dest='~/.themes/{{ item }}/cinnamon/cinnamon.css'
-#      regexp='font-family.+$'
-#      replace='font-family: MigMix 1C;'
-#    with_items: " {{themes.stdout_lines}} "
-#    when: not ansible_check_mode
-#
-# TODO Make active window font punctuate
-# https://www.google.co.jp/search?safe=off&num=16&q=mint+active+window+cinnamon+-matome.naver.jp+-cookpad.com+-itpro.nikkeibp.co.jp+-rakuten.co.jp+-weblio.jp
-# It requires to modify cinnamon.css and a little complicated
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # Set timezone
@@ -484,7 +476,7 @@
 #On kali GUI, it accepts 'Japan' though
 #https://docs.ansible.com/ansible/2.3/timezone_module.html
   - name: set timezone to Asia/Tokyo
-    timezone:
+    community.general.timezone:
       name: Asia/Tokyo
     become: yes
 
@@ -528,8 +520,6 @@
 #
 # My Configuration file
 #
-# .mydevices
-# .myservices
   - name: mydevices - copy scripts to autostart
     copy: >
       src=./.mydevices
@@ -672,26 +662,14 @@
 # how to modify url
 # https://note.mu/junf/n/nc710a82cad00
 # TODO: not to upload local file, just replace urls
-  - name: apt source list
-    copy: >
-      src=./sources.list
-      dest=/etc/apt/sources.list
-      mode=0644
-    become: yes
-    when: ansible_distribution == 'Linux Mint'
+  # Preserve distribution-managed APT sources; bundled version pins obsolete Ubuntu focal.
 #https://www.kali.org/docs/general-use/kali-linux-sources-list-repositories/
 #
 
 #
 # sources.list for kali
 #
-  - name: sources.list
-    copy: >
-      src=./kali.sources.list
-      dest=/etc/apt/sources.list
-      mode=0644
-    become: true
-    when: ansible_distribution == 'Kali GNU/Linux'
+  # Kali mirror selection is handled above; keep the other repository settings.
 
 #
 # fcitx mozc
@@ -700,18 +678,35 @@
   - name: install ime, fcitx mozc
     apt:
       name:
-        - fcitx
-        - fcitx-mozc
+        - fcitx5
+        - fcitx5-mozc
+        - im-config
       state: latest
       install_recommends: yes
     become: true
     when: avoid_some is failed
-    #when: ansible_distribution == 'Linux Mint' or ansible_distribution == 'Debian' or ansible_distribution == 'Ubuntu'
-  - name: set fcitx as default, restarting is required
-    command: im-config -n fcitx
+  - name: Detect im-config command-line syntax
+    command: im-config -h
+    register: im_config_help
+    changed_when: false
+    # Older im-config releases may treat -h as an unknown option.
+    failed_when: im_config_help.rc not in [0, 1]
     when: avoid_some is failed
-    #when: ansible_distribution == 'Linux Mint' or ansible_distribution == 'Debian' or ansible_distribution == 'Ubuntu'
+  - name: set fcitx as default, restarting is required
+    command:
+      argv:
+        - im-config
+        - "{{ '-w' if '-w <name>' in (im_config_help.stdout ~ im_config_help.stderr) else '-n' }}"
+        - fcitx5
+    when: avoid_some is failed
     #https://stackoverflow.com/questions/52743147/changing-ansible-loop-due-to-v2-11-deprecation
+    #Configure
+    #Addons -> Classic UI -> Theme -> Dark
+    #Input Method -> add Mozc
+    #Issues
+    #https://www.google.com/search?q=linux+%E5%A4%89%E6%8F%9B%E5%80%99%E8%A3%9C+%E5%B7%A6%E4%B8%8B
+    #https://fcitx-im.org/wiki/Using_Fcitx_5_on_Wayland#Popup_candidate_window
+    #https://bbs.archlinux.org/viewtopic.php?id=191072
 
 #
 # Node.js
@@ -724,126 +719,54 @@
     debug:
       msg: "nothing found, newly installing Node.js"
     when: is_node_installed is failed
-  - name: Node.js - Download preinstaller
-    get_url:
-      url: https://deb.nodesource.com/setup_current.x
-      dest: "/tmp/nodesetup.sh"
-      mode: 0665
-    when: is_node_installed is failed
-  - name: Node.js - preinstall
-    command: bash -E "/tmp/nodesetup.sh"
-    become: true
-    when: is_node_installed is failed
-  - name:  Node.js - Install
+  - name: Install Node.js from distribution repository
     apt:
       name:
         - nodejs
-      update_cache: yes
-      state: latest
+        - npm
+      state: present
     become: true
-    when: is_node_installed is failed
 
 #
 # AWS
 #
 #https://docs.aws.amazon.com/cli/latest/userguide/install-cliv2-linux.html
-  - name: aws - checking already installed
-    command: which aws
-    register: is_aws_installed
-    ignore_errors: true
-  - name: aws - checking already downloaded
-    command: ls /tmp/awscliv2.zip
-    register: is_aws_downloaded
-    ignore_errors: true
-  - name: Print on failed
-    debug:
-      msg: "nothing found, newly installing AWS"
-    when: is_aws_installed is failed
-  - name: aws - install
-    shell: curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-    args:
-      chdir: /tmp/
-    when: is_aws_installed is failed and is_aws_downloaded is failed
+  - name: AWS CLI v2 - Check installed version
+    command: aws --version
+    register: aws_cli_version
+    changed_when: false
+    failed_when: false
+  - name: AWS CLI v2 - Install from fresh vendor archive
     become: true
-  - name: aws - install
-    shell: unzip awscliv2.zip
-    args:
-      chdir: /tmp/
-    when: is_aws_installed is failed and is_aws_downloaded is failed
-    become: true
-  - name: aws - install
-    shell: ./aws/install
-    args:
-      chdir: /tmp/
-    when: is_aws_installed is failed
-    become: true
-
-# Tools for aws
-  - name: Tools for aws - install prerequisites
-    apt:
-      name:
-        - python3-pip
-      state: latest
-      install_recommends: yes
-    become: true
-  - name: upgrade pip
-    ansible.builtin.pip:
-      name: pip
-      executable: pip3
-      state: forcereinstall
-    become: true
-  - name: install tools for AWS
-    pip:
-      name:
-        - cfn-lint
-        - rdk
-      #https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install-linux.html
-      executable: pip3
-      #become: true
-      #consider to add more tools for handy
-      #https://github.com/awslabs/aws-data-wrangler
-      #https://github.com/awslabs/cloudwatch-api-tracker
-      #https://github.com/awslabs/aws-reserved-instance-expiration-notification
-      #https://github.com/awslabs/cloudwatch-logs-analyze-data
-      #https://github.com/awslabs/serverless-photo-recognition
-      #https://github.com/awslabs/aws-sam-cli
-      #https://github.com/awslabs/aws-cloudformation-templates
-      #https://github.com/awslabs/aws-deployment-framework
-  - name: aws - checking version of aws
-    shell: aws --version
-    register: awsversion
-    ignore_errors: true
-  - name: Print for aws version
-    debug:
-      msg: "{{ awsversion.stdout }}"
-  - name: aws - checking version of aws
-    shell: aws --version | grep 'aws-cli/2'
-    register: is_awscliv2_present
-
-## jpterm/jmespath
-#https://pypi.org/project/jmespath-terminal/
-  - name: jpterm/jmespath - checking already installed
-    command: which jpterm
-    register: is_jmespath_installed
-    ignore_errors: true
-  - name: Print on failed
-    debug:
-      msg: "nothing found, newly installing jmespath"
-    when: is_jmespath_installed is failed
-  - name: install tools for jmespath
-    shell: sudo wget https://github.com/jmespath/jp/releases/download/0.1.2/jp-linux-amd64 -O /usr/local/bin/jpterm && sudo chmod +x /usr/local/bin/jpterm
-    become: true
-    when: is_jmespath_installed is failed
-      # does not work on mine
-      #  - name: install tools for jmespath
-      #    pip: name={{ item }} extra_args="-U"
-      #    with_items:
-      #      - install jmespath-terminal #https://github.com/jmespath/jmespath.terminal
-      #    become: true
-      #
-      #in pip, an error below
-      #ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
-      #jmespath-terminal 0.2.1 requires urwid==1.2.2, but you have urwid 2.1.2 which is incompatible.
+    when: aws_cli_version.rc != 0 or 'aws-cli/2.' not in (aws_cli_version.stdout ~ aws_cli_version.stderr)
+    block:
+      - name: AWS CLI v2 - Ensure archive extraction dependency
+        apt:
+          name: unzip
+          state: present
+      - name: AWS CLI v2 - Create temporary download directory
+        tempfile:
+          state: directory
+          prefix: pde-awscli-
+        register: aws_cli_tmp
+      - name: AWS CLI v2 - Download vendor archive
+        get_url:
+          url: "https://awscli.amazonaws.com/awscli-exe-linux-{{ ansible_facts['architecture'] }}.zip"
+          dest: "{{ aws_cli_tmp.path }}/awscliv2.zip"
+          mode: '0600'
+      - name: AWS CLI v2 - Extract archive
+        unarchive:
+          src: "{{ aws_cli_tmp.path }}/awscliv2.zip"
+          dest: "{{ aws_cli_tmp.path }}"
+          remote_src: true
+      - name: AWS CLI v2 - Install
+        command: "{{ aws_cli_tmp.path }}/aws/install --update"
+    always:
+      - name: AWS CLI v2 - Remove temporary files
+        file:
+          path: "{{ aws_cli_tmp.path }}"
+          state: absent
+        when: aws_cli_tmp is defined and aws_cli_tmp.path is defined
 
   - name: uninstall packages
     apt:
@@ -851,7 +774,7 @@
         - ufw
       state: absent
     become: true
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # urxvt plugins
@@ -903,7 +826,6 @@
 #
 # urxvt icon
 #/var/tmp/urxvt.icon.png
-#wget https://gist.github.com/o2346/4d2787d27db42b7f68032127a2f0c888/raw/547a59803de8fedf94bac66570a7699356a5ab8a/ursvt.icon.png -o /var/tmp/urxvt.icon.png
   - name: Download urxvt.icon.png
     get_url:
       url: https://gist.github.com/o2346/4d2787d27db42b7f68032127a2f0c888/raw/547a59803de8fedf94bac66570a7699356a5ab8a/ursvt.icon.png
@@ -929,21 +851,21 @@
       name:
         - neovim
         - tmux
-          #- rxvt-unicode-256color
         - rxvt-unicode
-          #https://wiki.archlinux.org/index.php/Rxvt-unicode
-          #https://superuser.com/questions/454825/linux-terminal-emulator-with-custom-line-height-and-character-spacing
-          #http://malkalech.com/urxvt_terminal_emulator
-          #urxvtd
-          #urxvt-perls
-          #https://www.youtube.com/watch?v=_kjbj-Ez1vU
         - xsel
           #https://beyondjapan.com/blog/2017/01/japanese-gothic-fonts-on-linux/
         - fontforge
         - fonts-ricty-diminished
         - fonts-migmix
         - fonts-takao
-        - fonts-noto  # sans mono cjk jp regular for terminal
+        - fonts-noto-core  # retain Noto components except fonts-noto-cjk-extra
+        - fonts-noto-cjk
+        - fonts-noto-color-emoji
+        - fonts-noto-extra
+        - fonts-noto-mono
+        - fonts-noto-ui-core
+        - fonts-noto-ui-extra
+        - fonts-noto-unhinted
         - fonts-vlgothic # regular may be nice for teminal
         - fonts-ipaexfont
         - fonts-ipafont
@@ -961,18 +883,16 @@
       name:
         - htop
         - nkf
-        - keepassx
-        #https://detail.chiebukuro.yahoo.co.jp/qa/question_detail/q11104779381
+        - keepassxc
         - wine
         - tig
         - whois
         - tree
         - inotify-tools
-          #enable notify-send command
         - libnotify-bin
         - w3m
         - w3m-img
-        - pdftk
+        - pdftk-java
           #https://cromwell-intl.com/open-source/pdf-not-authorized.html
         # okular settings: space & shift+space for next/previous page, instead of scrolling up/down
         - okular
@@ -984,17 +904,26 @@
           # https://github.com/adrianlopezroche/fdupes
           # https://askubuntu.com/questions/3865/how-to-find-and-delete-duplicate-files
         - nvme-cli #https://www.percona.com/blog/2017/02/09/using-nvme-command-line-tools-to-check-nvme-flash-health/
-          #brew is only the effective way found
-          #https://docs.brew.sh/Homebrew-on-Linux
-          #https://formulae.brew.sh/formula/transmission-cli
-          #https://github.com/transmission/transmission
-          #https://github.com/transmission/transmission/issues/4142#issuecomment-1434752805
-          #        - transmission-cli
         - socat
-        - neofetch
         - tsung
         - maven
+        - asciidoc
+        - asciidoc-common
+        - asciidoctor
+        - ruby-asciidoctor-plantuml
+        - ruby-asciidoctor-include-ext
     become: true
+  - name: Check distribution availability of fastfetch
+    command: apt-cache show fastfetch
+    register: fastfetch_package
+    changed_when: false
+    failed_when: false
+  - name: Install fastfetch from distribution repository when available
+    apt:
+      name: fastfetch
+      state: present
+    become: true
+    when: "fastfetch_package.rc == 0 and 'Package: fastfetch' in fastfetch_package.stdout"
   - name: Packages - Programming
     apt:
       state: latest
@@ -1003,24 +932,22 @@
         - ssh
         - sshpass
         - openssh-server
-          #https://www.itzgeek.com/how-tos/linux/ubuntu-how-tos/how-to-enable-ssh-on-ubuntu-18-04-linux-mint-19-debian-9.html
         - firewall-applet #replacement of ufw
-        #You are using pip version 8.1.1, however version 9.0.1 is available.
-        #You should consider upgrading via the 'pip install --upgrade pip' command.
+        # https://www.kali.org/tools/python-pip/
         - python3-pip
-        # pip broken problem:
-        #   sudo apt-get remove --purge python-pip
-        #   wget https://bootstrap.pypa.io/get-pip.py
-        #   python3 ./get-pip.py
-        # https://github.com/pypa/setuptools/issues/937
-        # sudo pip install -U setuptools
-        # sudo pip install csvkit
         - cmake
         - rsync
         - bc
         - adb
         - sshuttle
     become: true
+  - name: Check distribution availability of xsane
+    command: apt-cache policy xsane
+    environment:
+      LC_ALL: C
+    register: xsane_policy
+    changed_when: false
+    failed_when: false
   - name: Packages - Multimedia
     apt:
       state: latest
@@ -1033,10 +960,10 @@
         - sox
         - shotwell #image viewer for .NEF https://www.linuxquestions.org/questions/linux-newbie-8/viewing-nef-4175596548/
           # https://yermakov.net/adding-nef-preview-to-linux-mint-file-manager-nemo/
-          #- gnome-raw-thumbnailer
         - libopenraw7
         - libopenrawgnome7
         - imagemagick
+        - darktable
         - dcraw
           #- ufraw
           #- ufraw-batch
@@ -1045,16 +972,13 @@
           #- glxgears
         - gimp
         - exiftool
-        - xsane
+        - "{{ 'xsane' if xsane_policy.rc == 0 and 'Candidate:' in xsane_policy.stdout and 'Candidate: (none)' not in xsane_policy.stdout else 'simple-scan' }}"
         - inkscape
         - mediainfo
         - mirage
-          #- gwenview
-          #- viewnior
         - ristretto
         - gnome-sound-recorder
           #- darktable
-          #https://www.darktable.org/ TODO
         # nvidia-smi -q -d temperature #https://askubuntu.com/questions/34449/how-to-see-the-video-card-temperature-nvidia-ati-intel
         #- nvidia-driver-430
         #- nvidia-settings
@@ -1076,42 +1000,41 @@
         #driver   : nvidia-415 - third-party free
         - jpegoptim
     become: true
+  - name: Check distribution availability of speedtest-cli
+    command: apt-cache policy speedtest-cli
+    environment:
+      LC_ALL: C
+    register: speedtest_policy
+    changed_when: false
+    failed_when: false
+  - name: Install speedtest-cli when available (fast-cli is retained below)
+    apt:
+      name: speedtest-cli
+      state: latest
+    become: true
+    when: "speedtest_policy.rc == 0 and 'Candidate:' in speedtest_policy.stdout and 'Candidate: (none)' not in speedtest_policy.stdout"
   - name: Packages - Miscs
     apt:
       state: latest
       name:
         - chromium
-        - vivaldi-stable
         # http://laugh-labo.blogspot.jp/2012/02/sitecustomizepy.html
         - guile-3.0
         - guile-3.0-dev
-        # https://bw.org/ldcsql/
-        # preparation for - SID - SQL Interactive Demonstrator by Bill Weinman
-        # deploy sid into docroot afterward
-        #- apache2
-        #- php
-        #- libapache2-mod-php
-        #- php-sqlite3
-        #- php-common
         # http://www.mirandora.com/?p=697
-        # ~/.config/chromium/Default/History
         - sqlite3
         # benchmark https://www.howtoforge.com/how-to-benchmark-your-system-cpu-file-io-mysql-with-sysbench
-        #https://ss.scphys.kyoto-u.ac.jp/person/yonezawa/contents/program/gnuplot/index.html
+        # https://ss.scphys.kyoto-u.ac.jp/person/yonezawa/contents/program/gnuplot/index.html
         - gnuplot
         # - pandoc apt has old version. see  https://pandoc.org/installing.html
+        - python3-tinycss2
+        - poppler-utils
         - pv
         - ttf-mscorefonts-installer
           #After installing the fonts, we need to update the font cache using command:
           #sudo fc-cache -f -v
           #https://www.ostechnix.com/install-microsoft-windows-fonts-ubuntu-16-04/
-
-          #http://zairyo.susi.oita-u.ac.jp/wordpress/?p=7385
-          #convert: not authorized `show:' @ error/constitute.c/WriteImage/1028.
         - build-essential
-          #      - wopr
-        - speedtest-cli
-        - peek
         - kazam
         - libreoffice
           #https://askubuntu.com/questions/283559/how-can-i-run-disk-utility-in-terminal-via-a-comand-line
@@ -1119,35 +1042,11 @@
         - gnome-disk-utility
         - wmctrl
         - rename
+        #https://www.kali.org/tools/python-virtualenv/
+        - python3-virtualenv
+        - gpick #https://stackoverflow.com/a/10243630
     become: true
-    #when: avoid_some is failed
-
-    #VPN tool
-    #https://github.com/yuezk/GlobalProtect-openconnect
-    #
     #https://stackoverflow.com/questions/35942754/how-can-i-save-username-and-password-in-git
-    #
-        #  - name: gpclient - Clone a repo with separate git directory
-        #    git:
-        #      repo: https://github.com/yuezk/GlobalProtect-openconnect.git
-        #      dest: /tmp/gpclient
-        #https://github.com/yuezk/GlobalProtect-openconnect
-  - name: gpclient - checking already installed
-    command: which gpclient
-    register: is_gpclient_installed
-    ignore_errors: true
-
-  - name: gpclient - Clone a repo with separate git directory
-    command: git clone https://github.com/yuezk/GlobalProtect-openconnect.git /tmp/gpclient
-    when: is_gpclient_installed is failed
-    ignore_errors: true
-
-  - name: gpclient - Configure, compile and install gpclient in Debian
-    command: ./scripts/install-debian.sh
-    args:
-      chdir: /tmp/gpclient
-    when: is_gpclient_installed is failed
-
 
 #\begin{mp3splt}
 #
@@ -1157,96 +1056,23 @@
     apt:
       state: latest
       name:
-        - mp3wrap
-          #https://mp3wrap.sourceforge.net/
+        - mp3splt
     become: true
-    # following may not need anymore, now apt supports it on even kali
-    #when: ansible_distribution == 'Linux Mint'
-    #    # Task Abobe does not work on kali. Build from source following
-    #    # https://packages.debian.org/search?keywords=mp3splt
-    #  - name: mp3splt - checking already installed
-    #    command: which mp3splt
-    #    register: is_mp3splt_installed
-    #    ignore_errors: true
-    #  - name: Print on failed
-    #    debug:
-    #      msg: "nothing found, newly installing mp3splt"
-    #    when: is_mp3splt_installed is failed
-    #  - name: mp3splt - Install a .deb package
-    #    apt:
-    #      deb: http://ftp.us.debian.org/debian/pool/main/m/mp3splt/libmp3splt_0.9.2-3+b1_amd64.deb
-    #    become: true
-    #    when: is_mp3splt_installed is failed
-    #  - name: mp3splt - Install a .deb package
-    #    apt:
-    #      deb: http://ftp.us.debian.org/debian/pool/main/m/mp3splt/mp3splt_2.6.2+20170630-3+b1_amd64.deb
-    #    become: true
-    #    when: is_mp3splt_installed is failed
-    #- name: mp3splt - Confirm
-    #  command: which mp3splt
 #\end{mp3splt}
 
 #\begin{glmark2}
 #
 # glmark2
 #
-  - name: glmark2 - install by apt, if supported
+  - name: Install glmark2 from distribution packages
     apt:
-      state: latest
-      name:
-        - glmark2
-    when: ansible_distribution == 'Linux Mint'
-    # Task Abobe does not work on kali. Build from source following
-    #https://www.pcsuggest.com/install-glmark2-debian/
+      name: glmark2
+      state: present
+    become: true
   - name: glmark2 - checking already installed
     command: which glmark2
     register: is_glmark2_installed
     ignore_errors: true
-  - name: Print on failed
-    debug:
-      msg: "nothing found, newly installing glmark2"
-    when: is_glmark2_installed is failed
-  - name: glmark2 - setup
-    apt:
-      state: latest
-      name:
-        - git
-        - g++
-        - build-essential
-        - pkg-config
-        - libx11-dev
-        - libgl1-mesa-dev
-        - libjpeg-dev
-        - libpng-dev # install libpng12-dev on Ubuntu/Mint
-    become: true
-    when: is_glmark2_installed is failed
-  - name: Clone a repo with separate git directory
-    git:
-      repo: https://github.com/glmark2/glmark2.git
-      dest: /tmp/glmark2
-    when: is_glmark2_installed is failed
-  - name: glmark2 - Configure, compile and install glmark2 in Debian
-    command: ./waf configure --with-flavors=x11-gl
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-  - name: glmark2 - Configure, compile and install glmark2 in Debian
-    command: ./waf build -j 4
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-  - name: glmark2 - Configure, compile and install glmark2 in Debian
-    command: ./waf install
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-    become: true
-  - name: glmark2 - Stripping the debian glmark2 binary will reduce the overall binary size hence it will  make the application launch faster
-    command: strip -s /usr/local/bin/glmark2
-    args:
-      chdir: /tmp/glmark2
-    when: is_glmark2_installed is failed
-    become: true
   - name: glmark2 - Confirm
     command: which glmark2
 #\end{glmark2}
@@ -1269,54 +1095,36 @@
       state: latest
       name:
         - docker.io
-        - docker-compose
     become: true
     when: is_docker_installed is failed
-  - name: Enable docker
-    command: sudo systemctl enable docker --now
-    become: true
-    when: is_docker_installed is failed
-      #  - name: user for docker
-      #    command: sudo usermod -aG docker $USER
-      #    become: true
-      #    when: is_docker_installed is failed
-  - name: docker-ce
-    shell: printf '%s\n' "deb https://download.docker.com/linux/debian bullseye stable" | sudo tee /etc/apt/sources.list.d/docker-ce.list
-    become: true
-    when: is_docker_installed is failed
-  - name: docker-ce
-    shell: curl -fsSL https://download.docker.com/linux/debian/gpg | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/docker-ce-archive-keyring.gpg
-    become: true
-    when: is_docker_installed is failed
-  - name: Docker - setup
-    apt:
-      update_cache: yes
-      state: latest
-      name:
-        - docker-ce
-        - docker-ce-cli
-        - containerd.io
-    become: true
-    when: is_docker_installed is failed
-  - name: add "{{ansible_user_id}}" into group docker
+    #  - name: Enable docker
+    #    command: sudo systemctl enable docker --now
+    #    become: true
+    #    when: is_docker_installed is failed
+    #  - name: docker-ce
+    #    shell: printf '%s\n' "deb https://download.docker.com/linux/debian bullseye stable" | sudo tee /etc/apt/sources.list.d/docker-ce.list
+    #    become: true
+    #    when: is_docker_installed is failed
+    #  - name: docker-ce
+    #    shell: curl -fsSL https://download.docker.com/linux/debian/gpg | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/docker-ce-archive-keyring.gpg
+    #    become: true
+    #    when: is_docker_installed is failed
+    #  - name: Docker - setup
+    #    apt:
+    #      update_cache: yes
+    #      state: latest
+    #      name:
+    #        - docker-ce
+    #        - docker-ce-cli
+    #        - containerd.io
+    #    become: true
+    #    when: is_docker_installed is failed
+  - name: add "{{ansible_facts['user_id']}}" into group docker
     user:
-      name: "{{ansible_user_id}}"
+      name: "{{ansible_facts['user_id']}}"
       groups: docker
       append: yes
     become: true
-      #    when: is_docker_installed is failed
-#    old infos
-# https://www.kali.org/docs/containers/installing-docker-on-kali/
-#          #docker - complicated
-#          #https://docs.docker.com/engine/install/ubuntu/
-#          #https://www.liquidweb.com/kb/install-docker-ubuntu-16-04/
-#          #https://www.digitalocean.com/community/questions/how-to-fix-docker-got-permission-denied-while-trying-to-connect-to-the-docker-daemon-socket
-#          #https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install-linux.html
-#
-    #https://github.com/geerlingguy/ansible-role-docker/issues/77
-#TODO: https://github.com/geerlingguy/ansible-role-docker/issues/77#issuecomment-433856996
-#https://www.gesource.jp/weblog/?p=8493
-#
 #\end{docker}
 
 #
@@ -1334,8 +1142,6 @@
     lineinfile:
       dest: ~/.profile
       line: 'export PATH=~/.npm-global/bin:$PATH'
-  - name: source ~/.profile
-    shell: source ~/.profile | bash
   #TODO: consider altenative for ~/.profile since zsh as standard login shell
 
 #
@@ -1347,10 +1153,6 @@
       - eslint
       - eslint_d
 
-# randomize screen saver
-# TODO: http://applocator.blogspot.com/2017/01/random-screensaver-with-linux-mint.html
-#
-#
 #Vim with clipboard support
 #
   - name: vim - setup
@@ -1417,100 +1219,6 @@
     debug:
       msg: "nothing found, newly installing onedrive"
     when: is_onedrive_installed is failed
-    #  - name: install packages
-    #    apt:
-    #      name:
-    #        # https://ubuntuforums.org/showthread.php?t=1774516
-    #        - libcurl4-gnutls-dev
-    #        #- libcurl-dev
-    #        - libsqlite3-dev
-    #      state: latest
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #      #  - name: download for Onedrive
-    #      #    get_url:
-    #      #      url: http://master.dl.sourceforge.net/project/d-apt/files/d-apt.list
-    #      #      dest: /etc/apt/sources.list.d/d-apt.list
-    #      #    become: true
-    #      #  - name: apt-key
-    #      #    shell: apt-key adv --keyserver keyserver.ubuntu.com --recv-keys EBCF975E5BA24D5E
-    #      #    become: true
-    #      #  - name: apt-key add for Onedrive
-    #      #    apt_key:
-    #      #      url: "http://dlang.org/d-keyring.gpg"
-    #      #      state: present
-    #      #    become: true
-    #      #  - name: Run the equivalent of "apt-get update" as a separate step
-    #      #    apt:
-    #      #      update_cache: yes
-    #      #    become: true
-    #      #    when: not ansible_check_mode
-    #  #https://d-apt.sourceforge.io/
-    #  - name: dmd
-    #    shell: wget https://netcologne.dl.sourceforge.net/project/d-apt/files/d-apt.list -O /etc/apt/sources.list.d/d-apt.list
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #  - name: dmd
-    #    shell: sudo apt-get update --allow-insecure-repositories && sudo apt-get -y --allow-unauthenticated install --reinstall d-apt-keyring && sudo apt-get update
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #  - name: dmd - install
-    #    apt:
-    #      update_cache: yes
-    #      state: latest
-    #      name:
-    #        - dmd-compiler
-    #        - dmd-tools
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #  - name: clone Onedrive
-    #    git:
-    #      repo: https://github.com/skilion/onedrive
-    #      dest: /opt/onedrive
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #  - name: make all
-    #    make:
-    #      chdir: /opt/onedrive
-    #      target: /opt/onedrive/Makefile
-    #    when: is_onedrive_installed is failed
-    #    become: true
-    #  - name: make install
-    #    command: make install
-    #    args:
-    #      chdir: /opt/onedrive
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #  - name: Add an Apt signing key, uses whichever key is at the URL
-    #    ansible.builtin.apt_key:
-    #      url: https://download.opensuse.org/repositories/home:/npreining:/debian-ubuntu-onedrive/Debian_10/Release.key
-    #      state: present
-    #    become: yes
-    #    when: is_onedrive_installed is failed
-    #  - name: install onedrive
-    #    apt:
-    #      name:
-    #        - onedrive
-    #      state: latest
-    #    become: true
-    #    when: is_onedrive_installed is failed
-    #  - name: create ~/.config/onedrive directory if it doesn't exist
-    #    file:
-    #      path: ~/.config/onedrive
-    #      state: directory
-    #      mode: 0755
-    #    when: is_onedrive_installed is failed
-    #  #https://github.com/abraunegg/onedrive/blob/master/docs/USAGE.md#configuration
-    #  - name: copy onedrive.conf
-    #    get_url:
-    #      url: https://raw.githubusercontent.com/abraunegg/onedrive/master/config
-    #      dest: ~/.config/onedrive/config
-    #      mode: 0555
-    #    when: is_onedrive_installed is failed
-      #  - name: systemd onedrive enabled
-      #    command: systemctl --user enable onedrive
-      #  - name: systemd onedrive start
-      #    command: systemctl --user start onedrive
   - name: onedtive - install
     apt:
       state: latest
@@ -1529,11 +1237,6 @@
       name:
         - rclone
     become: true
-    #  - name: rclone install
-    #    shell: which rclone || curl https://rclone.org/install.sh | sudo bash
-    #    become: true
-    #    when: avoid_some is failed
-    #TODO: consider to do it through apt, availabe both mint & kali lately
 
 #
 # fast-cli - alternative for speedtest-cli
@@ -1557,16 +1260,21 @@
 # misc Settings
 #
   - name: zsh for login shell
-    user: name={{ansible_user_id}} shell=/bin/zsh
+    user: name={{ansible_facts['user_id']}} shell=/bin/zsh
     become: true
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # FireWall Settings
 # http://linuxbsdos.com/2015/12/07/first-thing-to-do-after-installing-linux-mint-17-3/
 #
-  - name: start firewalld
-    service: name=firewalld state=restarted enabled=yes
+  - name: Install firewalld
+    apt:
+      name: firewalld
+      state: present
+    become: true
+  - name: Start firewalld
+    service: name=firewalld state=started enabled=yes
     become: true
 
 #
@@ -1600,82 +1308,47 @@
 #
   - name: Fonts for Default
     command: gsettings set org.cinnamon.desktop.interface font-name "{{ font }}"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Fonts for Desktop
     command: gsettings set org.nemo.desktop font "{{ font }}"
-    when: ansible_distribution == 'Linux Mint'
+    when: ansible_facts['distribution'] == 'Linux Mint'
   - name: Fonts for Document
     command: gsettings set org.gnome.desktop.interface document-font-name "{{ font }}"
   - name: Fonts for monospace
     command: gsettings set org.gnome.desktop.interface monospace-font-name "{{ font_monospace }}"
   - name: Fonts for Window Titlebar
     command: gsettings set org.cinnamon.desktop.wm.preferences titlebar-font "{{ font_titlebar }}"
-    when: ansible_distribution == 'Linux Mint'
-
-#
-# Virtualbox
-#
-#
-  - name: Virtualbox - install
-    apt:
-      state: latest
-      name:
-        # https://sites.google.com/site/linuxnomemo/mint-use/virtualbox
-        - virtualbox
-        - virtualbox-qt
-        - virtualbox-dkms
-        - virtualbox-guest-additions-iso
-    become: true
-    when: avoid_some is failed
-  - name: add "{{ansible_user_id}}" into group netdev
-    user:
-      name: "{{ansible_user_id}}"
-      groups: vboxusers
-      append: yes
-    become: true
-    when: avoid_some is failed
+    when: ansible_facts['distribution'] == 'Linux Mint'
 
 #
 # pip
 #
-  - name: pip - install general packages
-    pip:
+  - name: Ensure pipx for Python CLI applications
+    apt:
+      name: pipx
+      state: present
+    become: true
+  - name: Ensure distribution-managed Python packaging tools
+    apt:
       name:
-        - pip
-        - setuptools
-        - csvkit
+        - python3-pip
+        - python3-setuptools
+      state: present
     become: true
-    when: avoid_some is failed
+  - name: Inspect installed pipx applications
+    command: pipx list --json
+    register: pipx_installed
+    changed_when: false
+  - name: Install Python CLI applications using pipx
+    command: "pipx install {{ item }}"
+    loop:
+      - csvkit
+      - uploadserver
+      - mitmproxy
+    when: item not in (pipx_installed.stdout | from_json).venvs
 
-  - name: sitecustomize.py
-    blockinfile:
-      dest: /etc/python2.7/sitecustomize.py
-      insertafter: '^# install the apport exception handler if available'
-      content: |
-        import sys
-        sys.setdefaultencoding('utf-8')
-    become: true
-    when: avoid_some is failed
+#https://laugh-labo.blogspot.com/2012/02/sitecustomizepy.html
 
-#
-# mail command settings
-#
-#  - name: mail utils install
-#    apt:
-#      name:
-#        - mailutils
-#        - exim4
-#      update_cache: yes
-#      state: latest
-#    become: true
-#  - name: copy exim4 cfg file
-#    copy: >
-#      src=./src/update-exim4.conf.conf
-#      dest=/etc/exim4/update-exim4.conf.conf
-#    become: true
-#  - shell: update-exim4.conf
-#    become: true
-# tail -f /var/log/exim4/mainlog
 
   - name: kvm install packages
     apt:
@@ -1688,32 +1361,26 @@
         - libvirt-clients
       state: latest
     become: true
-    when: avoid_some is failed
-      #  - name: start libvirt-bin
-      #    service: name=libvirt-bin state=restarted enabled=yes
-      #    become: true
-  #http://acchi-muite-hoi.hatenablog.com/entry/2016/08/18/102709
   - name: add vhost_net to load module
     lineinfile:
       dest: /etc/modules
       line: 'vhost_net'
     become: true
     when: avoid_some is failed
-  - name: adduser
-    user: >-
-      name={{ansible_user_id}}
-      groups=root,libvirt,kvm
-      append=true
+  - name: Add current user to libvirt and kvm groups
+    user:
+      name: "{{ ansible_facts['user_id'] }}"
+      groups: libvirt,kvm
+      append: true
     become: true
     when: avoid_some is failed
-
-      #https://linuxhint.com/install_kvm_virtualization_ubuntu/
 
 # w3m
   - name: create ~/.w3m directory if it doesn't exist
     file:
       path: ~/.w3m
       state: directory
+      mode: '0755'
 
 # remove screen reader
 # https://askubuntu.com/questions/278693/how-do-i-stop-orca-screen-reader
@@ -1729,29 +1396,35 @@
       state: latest
     become: true
     when: avoid_some is failed
-  - name: Creates directory
-    file:
-      path: /opt/plantuml
-      state: directory
+  - name: Install PlantUML from distribution packages
+    apt:
+      name: plantuml
+      state: present
     become: true
-  - name: check existence of plantuml
-    stat: path=/opt/plantuml/plantuml.jar
-    register: has_plantml
-  - name: download PlantUML
-    get_url:
-      url: http://sourceforge.net/projects/plantuml/files/plantuml.jar/download
-#curl -O -J -L
-#https://unix.stackexchange.com/questions/74334/how-to-download-files-with-wget-where-the-page-makes-you-wait-for-download
-      dest: /opt/plantuml/
-      mode: 0555
+    when: avoid_some is failed
+  - name: Preserve legacy PlantUML jar path
+    when: avoid_some is failed
     become: true
-    when: not has_plantml.stat.exists
+    block:
+      - name: Ensure legacy PlantUML directory
+        file:
+          path: /opt/plantuml
+          state: directory
+          mode: '0755'
+      - name: Check existing PlantUML jar
+        stat:
+          path: /opt/plantuml/plantuml.jar
+        register: plantuml_legacy_jar
+      - name: Link distribution PlantUML jar at original path
+        file:
+          src: /usr/share/plantuml/plantuml.jar
+          dest: /opt/plantuml/plantuml.jar
+          state: link
+        when: not plantuml_legacy_jar.stat.exists
 
 #
 # latex
 #
-# do it manually for now, because it's time-consuming
-#  - command: sudo apt install texlive-full
   - name: install latex(instead of texlive-full)
     apt:
       name:
@@ -1759,7 +1432,6 @@
         - texlive-lang-japanese
         - texlive-xetex
         - pandoc
-          #        - texlive-fonts-recommended
       state: latest
     become: true
     when: avoid_some is failed
@@ -1767,252 +1439,128 @@
 # https://linuxconfig.org/how-to-install-latex-on-ubuntu-20-04-focal-fossa-linux
 
 #
-# mitmdump
+# brew (AWS SAM, Android Studio and Teams for Linux excluded by request)
 #
-#consider to migrate the way by apt. Available on latest distros
-  - name: install dependencies for mitmproxy
-    apt:
-      name:
-        - python3-dev
-        - python3-pip
-        - libffi-dev
-        - libssl-dev
-      state: latest
-    become: true
-    when: avoid_some is failed
-
-  - name: upgrade pip
-    pip:
-      name: pip
-      executable: pip3
-      state: latest
-    become: true
-    when: avoid_some is failed
-
-  - name: upgrade pip
-    pip:
-      name: pip
-      state: latest
-    become: true
-    when: avoid_some is failed
-
-  - name: mitmproxy
-    command: pip3 install --ignore-installed mitmproxy
-    become: true
-    when: avoid_some is failed
-
-#Android Studio
-#https://developer.android.com/studio/install
-#
-# Check 'omit some packages' flag
-#
-  - name: refer a sign of android-studio
-    command: ls /tmp/android-studio
-    register: is_androidstudio_installed
-    ignore_errors: true
-  - name: install dependencies for Android studio installation
-    apt:
-      name:
-        - python3-dev
-        - wget
-        - curl
-      state: latest
-    become: true
-    when: is_androidstudio_installed is failed
-  - name: download Android Studio
-    shell: curl https://developer.android.com/studio | grep -iEoh "http.*linux\.tar\.gz" | xargs wget -P /tmp/
-    when: is_androidstudio_installed is failed
-  - name: Extract saved Android Studio
-    shell: ls /tmp/android-studio*.tar.gz | xargs -I{} tar -xf {} -C /tmp/
-    when: is_androidstudio_installed is failed
-  - name: Move Android Studio
-    command: cp -r /tmp/android-studio /opt/
-    become: true
-    when: is_androidstudio_installed is failed
-
-#Another option
-#https://www.fosshub.com/Android-x86.html
-
-
-#Java https://www.oracle.com/java/technologies/downloads/#java11
-
-#
-# brew
-#
-  - name: Check brew is executable
-    command: ls /home/linuxbrew/.linuxbrew/bin/brew
+  - name: Homebrew - Check existing executable
+    stat:
+      path: /home/linuxbrew/.linuxbrew/bin/brew
     register: brew_installed
-    ignore_errors: true
-
-      #  - name: Print on succeeded confirmation
-      #    debug:
-      #      msg: "{{ brew_installed.stdout }}"
-      #    when: brew_installed is succeeded
-
-  #https://brew.sh/
-  #/home/linuxbrew/.linuxbrew/bin/brew
-  - name: homebrew
-    shell: /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-    when: brew_installed is failed
-
-  - name: homebrew update
-    homebrew:
-      update_homebrew: yes
-    when: brew_installed is failed
-    ignore_errors: true
-
-  #https://formulae.brew.sh/formula/transmission-cli
-  - name: homebrew packages install
-    homebrew:
-      name: '{{ item.name }}'
-      state: '{{ item.state | default("latest") }}'
-      install_options: '{{ item.install_options | default(omit) }}'
-    with_items: '{{ homebrew_packages }}'
-    when: brew_installed is failed
-
-  - name: homebrew upgrade
-    homebrew:
-      upgrade_all: true
-
-#
-#SAM
-#
-#https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install-linux.html
-#  - name: homwbrew - checking already installed
-#    command: test -d /home/linuxbrew/.linuxbrew
-#    register: is_brew_installed
-#    ignore_errors: true
-#  - name: install homebrew
-#    shell: '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
-#    when: is_brew_installed is failed
-#      #- name: install homebrew and sam
-#      #  shell: curl https://raw.githubusercontent.com/o2346/pde/develop/debian/brew-sam.sh | bash -s
-#      #  when: is_brew_installed is failed
-#      # - name: install sam
-#      #   shell: 'test -d /home/linuxbrew/.linuxbrew && eval $(/home/linuxbrew/.linuxbrew/bin/brew shellenv) && brew install aws-sam-cli'
-#      #     #when: is_brew_installed is failed
-#      #   # 2nd invocation of 'brew install aws-sam-cli' is necessary to complete. I have no idea why
-  - name: install sam 2nd invocation for unkown reason
-    shell: 'test -d /home/linuxbrew/.linuxbrew && eval $(/home/linuxbrew/.linuxbrew/bin/brew shellenv) && brew install aws-sam-cli'
-      #when: is_brew_installed is failed
-    # 2nd invocation of 'brew install aws-sam-cli' is necessary to complete. I have no idea why
-  - name: Create symbolic link for sam
-    file:
-      src: "/home/linuxbrew/.linuxbrew/bin/sam"
-      dest: "/usr/local/bin/sam"
-      state: link
+  - name: Homebrew - Prepare prerequisites
+    apt:
+      name:
+        - build-essential
+        - procps
+        - curl
+        - file
+        - git
+      state: present
     become: true
-    # In addition, ensure path to '/home/linuxbrew/.linuxbrew/bin/sam'. Then finally you could invoke the command 'sam'
-    # Gave up adding to PATH or alias in .zshenv, .zshrc, did not work
+    when: not brew_installed.stat.exists
+  - name: Homebrew - Check prefix
+    stat:
+      path: /home/linuxbrew/.linuxbrew
+    register: brew_prefix
+  - name: Homebrew - Prepare writable prefix for initial installation
+    file:
+      path: /home/linuxbrew/.linuxbrew
+      state: directory
+      owner: "{{ ansible_facts['user_id'] }}"
+      mode: '0755'
+    become: true
+    when: not brew_prefix.stat.exists
+  - name: Homebrew - Install as the provisioning user
+    shell: |
+      set -e
+      installer=$(mktemp)
+      trap 'rm -f "$installer"' EXIT
+      curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o "$installer"
+      /bin/bash "$installer"
+    args:
+      executable: /bin/bash
+      creates: /home/linuxbrew/.linuxbrew/bin/brew
+    environment:
+      NONINTERACTIVE: '1'
+    when: not brew_installed.stat.exists
+  - name: Homebrew - Install retained packages
+    community.general.homebrew:
+      name: "{{ (homebrew_packages | map(attribute='name') | list) + (['fastfetch'] if (fastfetch_package.rc != 0 or 'Package: fastfetch' not in fastfetch_package.stdout) else []) }}"
+      state: latest
+      path: /home/linuxbrew/.linuxbrew/bin
+      update_homebrew: true
+  - name: Homebrew - Upgrade installed packages
+    community.general.homebrew:
+      path: /home/linuxbrew/.linuxbrew/bin
+      upgrade_all: true
+  - name: Homebrew - Remove unused dependencies
+    command: /home/linuxbrew/.linuxbrew/bin/brew autoremove
 
 #
-# Brave https://brave.com/linux/#release-channel-installation
+# Brave
 #
-  - name: Brave - Check
-    #command: ls /usr/share/keyrings/brave-browser-archive-keyring.gpg
+  - name: Brave - Check existing executable
     command: which brave-browser
     register: brave_prep
-    ignore_errors: true
-    become: yes
-  - name: Brave - installation
-    command: sudo curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
-    become: yes
-    when: brave_prep is failed
-  - name: Brave - installation
-    shell: echo "deb [signed-by=/usr/share/keyrings/brave-browser-archive-keyring.gpg] https://brave-browser-apt-release.s3.brave.com/ stable main"|sudo tee /etc/apt/sources.list.d/brave-browser-release.list
-    become: yes
-    when: brave_prep is failed
-  - name: Brave - installation
-    apt:
-      name:
-        - brave-browser
-      state: latest
-      update_cache: yes
+    changed_when: false
+    failed_when: false
+  - name: Brave - Configure signed APT repository and install browser
     become: true
-    when: brave_prep is failed
+    when: brave_prep.rc != 0
+    block:
+      - name: Brave - Download archive keyring
+        get_url:
+          url: https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+          dest: /usr/share/keyrings/brave-browser-archive-keyring.gpg
+          mode: '0644'
+      - name: Brave - Download vendor APT source
+        get_url:
+          url: https://brave-browser-apt-release.s3.brave.com/brave-browser.sources
+          dest: /etc/apt/sources.list.d/brave-browser-release.sources
+          mode: '0644'
+      - name: Brave - Remove superseded legacy source
+        file:
+          path: /etc/apt/sources.list.d/brave-browser-release.list
+          state: absent
+      - name: Brave - Install package
+        apt:
+          name: brave-browser
+          state: present
+          update_cache: yes
 
 #
-# teams-for-linux https://github.com/IsmaelMartinez/teams-for-linux
+# Asciidoctor extensions
 #
-  - name: Teams - Check
-    shell: sudo apt search teams-for-linux | grep installed
-    register: teams_prep
-    ignore_errors: true
-    become: yes
-  - name: Teams - installation
-    command: sudo mkdir -p /etc/apt/keyrings
-    become: yes
-    when: teams_prep is failed
-  - name: Teams - installation
-    command: sudo wget -qO /etc/apt/keyrings/teams-for-linux.asc https://repo.teamsforlinux.de/teams-for-linux.asc
-    become: yes
-    when: teams_prep is failed
-  - name: Teams - installation
-    shell: echo "deb [signed-by=/etc/apt/keyrings/teams-for-linux.asc arch=$(dpkg --print-architecture)] https://repo.teamsforlinux.de/debian/ stable main" | sudo tee /etc/apt/sources.list.d/teams-for-linux-packages.list
-    become: yes
-    when: teams_prep is failed
-  - name: Teams - installation
+  - name: Ensure RubyGems is available
     apt:
-      name:
-        - teams-for-linux
-      state: latest
-      update_cache: yes
+      name: ruby
+      state: present
     become: true
-    when: teams_prep is failed
+  - name: Install Asciidoctor extensions
+    community.general.gem:
+      name: "{{ item }}"
+      state: present
+      user_install: true
+    loop:
+      - asciidoctor-diagram
+      - asciidoctor-diagram-plantuml
 
 #
-# https://askubuntu.com/a/1233759
+# Desktop notifications
 #
+  - name: Check available desktop settings schemas
+    command: gsettings list-schemas
+    register: desktop_schemas
+    changed_when: false
+    failed_when: false
   - name: Suppress notifications, annoying
     command: gsettings set org.gnome.desktop.notifications show-banners false
-
-
-#
-# pip misc tools
-#
-  - name: install tools  pip misc tool
-    pip:
-      name:
-        - uploadserver
-      executable: pip3
+    when: desktop_schemas.rc == 0 and 'org.gnome.desktop.notifications' in desktop_schemas.stdout_lines
 
 #
-# pip all packages upgrade
+# npm global packages upgrade
 #
-#https://www.activestate.com/resources/quick-reads/how-to-update-all-python-packages/
-  - name: pip upgrade
-    shell: "pip install -U --user $(pip list -o | cut -f1 -d' ' | tr ' ' '\n' | awk '{if(NR>=3)print}' | cut -d' ' -f1)"
-    ignore_errors: true
-  - name: pip3 upgrade
-    shell: "pip3 install -U --user $(pip3 list -o | cut -f1 -d' ' | tr ' ' '\n' | awk '{if(NR>=3)print}' | cut -d' ' -f1)"
-    ignore_errors: true
-
-#
-# npm all packages upgrade
-#
-#https://docs.npmjs.com/updating-packages-downloaded-from-the-registry
   - name: npm upgrade
     command: npm update -g
 
-#
-# brew
-#
-#https://docs.npmjs.com/updating-packages-downloaded-from-the-registry
-  - name: brew
-    command: /home/linuxbrew/.linuxbrew/bin/brew update
-  - name: brew
-    command: /home/linuxbrew/.linuxbrew/bin/brew upgrade
-  - name: brew
-    command: /home/linuxbrew/.linuxbrew/bin/brew autoremove
-
-
-#
-# vmplayer
-#
-#https://labunix.hateblo.jp/entry/20150411/1428762367
-#https://netlog.jpn.org/r271-635/2019/06/ubuntu_vmware_remember_recent.html
-#sudo mkdir -p /etc/vmware/hostd && echo -e "<config>\n</config>" | sudo tee /etc/vmware/hostd/proxy.xml
-#
 #
 # apt autoclean, autoremove
 #
@@ -2024,11 +1572,6 @@
     apt:
       autoremove: yes
     become: true
-
-    #  handlers:
-    #  - name: restart ssh
-    #    service: name=sshd state=restarted
-    #    become: true
 
 # todo: add useful tools https://qiita.com/onokatio/items/50fb616f71bf3c5021b9
 # todo: apt-fast https://news.mynavi.jp/article/20161101-a177/
@@ -2049,47 +1592,18 @@
 
 #transfer host repo to guest for development
 #scp -r -P 47122 ~/Documents/pde mint@localhost:/tmp/
-#port may vary
 #
 #https://stackoverflow.com/questions/34333058/ansible-change-ssh-port-in-playbook
 
 #https://stackoverflow.com/a/60301387
 #ansible-playbook --extra-vars "ansible_sudo_pass=UNDEFINED" install.yml
 
-#It starts from host which has ansible 2.9.16,python2.7.12 Mint18.3
-#ansible-playbook -u mint -e target=localguest --extra-vars "ansible_sudo_pass=UNDEFINED" -i hosts  install.yml
-#but following error
-#
-# ____________________
-#< TASK [upgrade pip] >
-# --------------------
-#        \   ^__^
-#         \  (oo)\_______
-#            (__)\       )\/\
-#                ||----w |
-#                ||     ||
-#
-#An exception occurred during task execution. To see the full traceback, use -vvv. The error was: ImportError: No module named pkg_resources
-#fatal: [localhost]: FAILED! => {"changed": false, "msg": "Failed to import the required Python library (setuptools) on mint-Standard-PC-i440FX-PIIX-1996's Python /usr/bin/python2.7. Please read module documentation and install in the appropriate location. If the required library is installed, but Ansible is using the wrong Python interpreter, please consult the documentation on ansible_python_interpreter"}
 #
 #restart monitor
 #https://askubuntu.com/questions/143838/how-do-i-restart-cinnamon-from-the-tty
 #
-#preinstall packages for time saving in develop
-#sudo apt install -y 
-#https://stackoverflow.com/questions/27305177/how-can-i-remove-the-last-character-of-a-file-in-unix
-#cat debian/preinstallpacks.txt | sed -e 's/ *-//g' | sed -e 's/$/ \\/g' | sed '$ s/.$//'
-#cat debian/preinstallpacks.txt | sed -e 's/^ \+-//g' | tr -d '\n'
-#consider automate to generate preinstallpacks.txt like #<!--preinstall-dev [some-packs...] -->
-#
 #for 2nd invocation;
 #ansible-playbook /tmp/pde/debian/install.yml -K --connection=local
-#
-#TODO: a path 'python' must be redirected to appropriate version, for instance python3.8
-#%sam build
-#Error: PythonPipBuilder:Validation - Binary validation failed for python, searched for python in following locations  : ['/usr/bin/python', '/bin/python'] which did not satisfy constraints for runtime: python3.8. Do you have python for runtime: python3.8 on your PATH?
-#% sudo unlink python
-#% sudo ln -s python3.8 ./python
 #
 #TODO:
 #https://wiki.ubuntu.com/Multitouch/AppleMagicTrackpad
@@ -2118,4 +1632,4 @@
 #https://stackoverflow.com/a/35942890
 #
 #chrome settings  migration
-# https://www.geeksmint.com/backup-and-restore-google-chrome-profile-on-linux/ 
+#https://www.geeksmint.com/backup-and-restore-google-chrome-profile-on-linux/ 
