@@ -2,6 +2,9 @@
 - hosts: "{{ target | default('localhost') }}"
   vars:
     downloads: /home/{{ansible_user_id}}/Downloads
+    exam_home: "{{ ansible_facts['env']['HOME'] }}"
+    exam_config: "{{ ansible_facts['env']['XDG_CONFIG_HOME'] | default(exam_home ~ '/.config', true) }}"
+    exam_data: "{{ ansible_facts['env']['XDG_DATA_HOME'] | default(exam_home ~ '/.local/share', true) }}"
   become: no
   tasks:
 
@@ -42,3 +45,189 @@
 #https://wiki.debian.org/SynapticsTouchpad
 #https://bill.harding.blog/2017/12/27/toward-a-linux-touchpad-as-smooth-as-macbook-pro/
 
+#
+# Optional desktop preferences (run as the logged-in desktop user)
+#
+  - name: Desktop preferences - Require a user session
+    ansible.builtin.assert:
+      that:
+        - ansible_facts['user_uid'] != 0
+        - ansible_facts['env']['DBUS_SESSION_BUS_ADDRESS'] | default('') | length > 0
+      fail_msg: Run exam.yml as the logged-in desktop user, not with sudo.
+
+  - name: Desktop preferences - Create configuration directories
+    ansible.builtin.file:
+      path: "{{ item }}"
+      state: directory
+      mode: '0755'
+    loop:
+      - "{{ exam_config }}/qterminal.org"
+      - "{{ exam_config }}/autostart"
+      - "{{ exam_config }}/nvim/after/plugin"
+      - "{{ exam_config }}/xfce4"
+      - "{{ exam_data }}/dbus-1/services"
+
+#
+# Screen saver, Thunar, Ristretto and notification preferences
+#
+  - name: Desktop preferences - Configure XFCE applications
+    community.general.xfconf:
+      channel: "{{ item.channel }}"
+      property: "{{ item.property }}"
+      value_type: "{{ item.type }}"
+      value: "{{ item.value }}"
+      state: present
+    loop:
+      - { channel: xfce4-screensaver, property: /saver/enabled, type: bool, value: "false" }
+      - { channel: xfce4-screensaver, property: /saver/idle-activation/enabled, type: bool, value: "false" }
+      - { channel: thunar, property: /default-view, type: string, value: ThunarIconView }
+      - { channel: thunar, property: /last-view, type: string, value: ThunarIconView }
+      - { channel: thunar, property: /last-show-hidden, type: bool, value: "true" }
+      - { channel: thunar, property: /last-sort-column, type: string, value: THUNAR_COLUMN_DATE_MODIFIED }
+      - { channel: thunar, property: /last-sort-order, type: string, value: GTK_SORT_DESCENDING }
+      # Ristretto: fit to view (0), sort by date (2), descending (1).
+      - { channel: ristretto, property: /image/default-zoom, type: int, value: "0" }
+      - { channel: ristretto, property: /window/navigationbar/sort-type, type: uint, value: "2" }
+      - { channel: ristretto, property: /window/navigationbar/sort-order, type: uint, value: "1" }
+      - { channel: xfce4-notifyd, property: /do-not-disturb, type: bool, value: "true" }
+      - { channel: xfce4-notifyd, property: /gauge-ignores-dnd, type: bool, value: "false" }
+    loop_control:
+      label: "{{ item.channel }}:{{ item.property }}"
+
+  - name: Thunar - Select the XFCE file manager
+    ansible.builtin.lineinfile:
+      path: "{{ exam_config }}/xfce4/helpers.rc"
+      regexp: '^FileManager='
+      line: FileManager=thunar
+      create: true
+      mode: '0644'
+
+  - name: Thunar - Check the default directory handler
+    ansible.builtin.command: xdg-mime query default inode/directory
+    register: exam_directory_handler
+    changed_when: false
+    check_mode: false
+
+  - name: Thunar - Set the default directory handler
+    ansible.builtin.command: xdg-mime default thunar.desktop inode/directory
+    when: exam_directory_handler.stdout | trim != 'thunar.desktop'
+
+#
+# QTerminal
+#
+  - name: QTerminal - Set the view preferences
+    community.general.ini_file:
+      path: "{{ exam_config }}/qterminal.org/qterminal.ini"
+      section: General
+      option: "{{ item.option }}"
+      value: "{{ item.value }}"
+      no_extra_spaces: true
+      mode: '0600'
+    loop:
+      - { option: colorScheme, value: GreenOnBlack }
+      - { option: Borderless, value: "true" }
+
+  - name: QTerminal - Start at login
+    ansible.builtin.copy:
+      dest: "{{ exam_config }}/autostart/qterminal.desktop"
+      mode: '0644'
+      content: |
+        [Desktop Entry]
+        Type=Application
+        Name=QTerminal
+        Exec=qterminal
+        TryExec=qterminal
+        Terminal=false
+        Hidden=false
+
+#
+# Neovim
+#
+  - name: Neovim - Reuse vimrc
+    ansible.builtin.file:
+      src: "{{ exam_home }}/.vimrc"
+      dest: "{{ exam_config }}/nvim/init.vim"
+      state: link
+      force: false
+
+  - name: Neovim - Ensure clipboard provider for the current session
+    ansible.builtin.apt:
+      name: "{{ 'wl-clipboard' if (ansible_facts['env']['XDG_SESSION_TYPE'] | default('') == 'wayland' or ansible_facts['env']['WAYLAND_DISPLAY'] | default('') | length > 0) else 'xsel' }}"
+      state: present
+    become: true
+
+  - name: Neovim - Share the system clipboard
+    ansible.builtin.copy:
+      dest: "{{ exam_config }}/nvim/after/plugin/pde-clipboard.vim"
+      mode: '0644'
+      content: |
+        set clipboard+=unnamedplus
+
+#
+# Notifications
+# XFCE's Do Not Disturb still allows critical notifications.
+# Prevent both systemd user activation and direct D-Bus activation.
+# This intentionally disables the desktop notification API for this user.
+#
+  - name: Notifications - Prevent D-Bus activation
+    ansible.builtin.copy:
+      dest: "{{ exam_data }}/dbus-1/services/{{ item }}.service"
+      mode: '0644'
+      content: |
+        [D-BUS Service]
+        Name={{ item }}
+        Exec=/bin/false
+    loop:
+      - org.freedesktop.Notifications
+      - org.xfce.Notifyd
+
+  - name: Notifications - Check the XFCE notification service
+    ansible.builtin.command: systemctl --user show xfce4-notifyd.service --property=LoadState --value
+    register: exam_notifyd_service
+    changed_when: false
+    failed_when: false
+    check_mode: false
+
+  - name: Notifications - Stop and mask the XFCE notification service
+    ansible.builtin.systemd_service:
+      name: xfce4-notifyd.service
+      scope: user
+      state: stopped
+      masked: true
+    when:
+      - exam_notifyd_service.rc == 0
+      - exam_notifyd_service.stdout | trim not in ['', 'not-found']
+
+  - name: Notifications - Stop any remaining directly started notification daemon
+    ansible.builtin.command: "pkill -u {{ ansible_facts['user_uid'] }} -x xfce4-notifyd"
+    register: exam_notifyd_stop
+    changed_when: exam_notifyd_stop.rc == 0
+    failed_when: exam_notifyd_stop.rc not in [0, 1]
+
+#
+# Touchpad (XFCE/X11, libinput)
+#
+  - name: Touchpad - Discover devices supporting tap to click
+    ansible.builtin.shell: |
+      set -e
+      ids=$(xinput list --id-only)
+      for id in $ids; do
+        if xinput list-props "$id" | grep -qE '^[[:space:]]*libinput Tapping Enabled \('; then
+          xinput list --name-only "$id"
+        fi
+      done
+    register: exam_touchpads
+    changed_when: false
+    check_mode: false
+    when:
+      - ansible_facts['env']['DISPLAY'] | default('') | length > 0
+      - ansible_facts['env']['XDG_SESSION_TYPE'] | default('') != 'wayland'
+
+  - name: Touchpad - Enable tap to click persistently
+    community.general.xfconf:
+      channel: pointers
+      property: "/{{ item | replace(' ', '_') | regex_replace('[^A-Za-z0-9_-]', '') }}/Properties/libinput_Tapping_Enabled"
+      value_type: int
+      value: "1"
+      state: present
+    loop: "{{ exam_touchpads.stdout_lines | default([]) | unique | list }}"
