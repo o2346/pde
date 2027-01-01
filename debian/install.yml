@@ -223,14 +223,24 @@
       mode: '0644'
       content: |
         [ids]
-        *
+        #xps13 9320
+        0001:0001:6fb3735a
+        #xps13 9310 TBA
+
+        [global]
+        oneshot_timeout = 200
 
         [main]
-        leftcontrol = layer(fn)
+        leftcontrol = overload(fn, oneshot(doubletap))
+        rightcontrol = overload(fn, oneshot(doubletap))
+
+        [doubletap]
+        leftcontrol = esc
         rightcontrol = esc
 
         [fn]
-        grave = esc
+
+        # Function keys
         1 = f1
         2 = f2
         3 = f3
@@ -243,7 +253,43 @@
         0 = f10
         minus = f11
         equal = f12
-        backspace = delete
+
+        # Cursor keys
+        leftbrace = up
+        slash = down
+        semicolon = left
+        apostrophe = right
+
+        # Navigation
+        k = home
+        l = pageup
+        comma = end
+        dot = pagedown
+
+        # Multimedia
+        a = volumedown
+        s = volumeup
+        d = mute
+        f = ejectcd
+
+        # Special keys
+        backslash = insert
+        i = sysrq
+        o = scrolllock
+        p = pause
+        tab = capslock
+
+        # Numeric keypad
+        #h = kpasterisk
+        #j = kpslash
+        #n = kpplus
+        #m = kpminus
+        #enter = kpenter
+
+        grave = delete
+
+        # HHKB Mac-mode power key (optional)
+        # esc = power
     become: true
     when: is_xps13 is succeeded
     register: keyd_config
@@ -1045,6 +1091,8 @@
         #https://www.kali.org/tools/python-virtualenv/
         - python3-virtualenv
         - gpick #https://stackoverflow.com/a/10243630
+        - shellcheck
+        - hyperfine
     become: true
     #https://stackoverflow.com/questions/35942754/how-can-i-save-username-and-password-in-git
 
