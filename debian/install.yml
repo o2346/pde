@@ -227,16 +227,10 @@
         0001:0001:6fb3735a
         #xps13 9310 TBA
 
-        [global]
-        oneshot_timeout = 200
-
         [main]
-        leftcontrol = overload(fn, oneshot(doubletap))
-        rightcontrol = overload(fn, oneshot(doubletap))
-
-        [doubletap]
-        leftcontrol = esc
-        rightcontrol = esc
+        leftcontrol = layer(fn)
+        rightcontrol = layer(fn)
+        leftmeta = overload(meta, esc)
 
         [fn]
 
