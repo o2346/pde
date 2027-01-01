@@ -223,9 +223,8 @@
       mode: '0644'
       content: |
         [ids]
-        #xps13 9320
+        #xps13 9310 / 9320
         0001:0001:6fb3735a
-        #xps13 9310 TBA
 
         [main]
         leftcontrol = layer(fn)
