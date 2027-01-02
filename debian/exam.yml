@@ -75,7 +75,45 @@
       - "{{ exam_config }}/autostart"
       - "{{ exam_config }}/nvim/after/plugin"
       - "{{ exam_config }}/xfce4"
+      - "{{ exam_config }}/gtk-3.0"
       - "{{ exam_data }}/dbus-1/services"
+
+#
+# GTK3 - Kali-Dark appearance override
+#
+  - name: GTK3 - Install black background and dark green selection
+    ansible.builtin.copy:
+      dest: "{{ exam_config }}/gtk-3.0/gtk.css"
+      mode: '0644'
+      backup: true
+      content: |
+        window.background,
+        .background,
+        .view:not(:selected),
+        .sidebar,
+        textview text,
+        headerbar,
+        .titlebar {
+            background-color: #000000;
+            background-image: none;
+        }
+        *:selected,
+        selection {
+            background-color: #133201;
+            background-image: none;
+            color: #FFFFFF;
+        }
+        @define-color theme_selected_bg_color #133201;
+        @define-color theme_unfocused_selected_bg_color #133201;
+        @define-color theme_selected_fg_color #FFFFFF;
+        @define-color theme_unfocused_selected_fg_color #FFFFFF;
+        .thunar .view:selected,
+        .thunar .view:selected:backdrop,
+        .thunar .view:active {
+            background-color: #133201;
+            background-image: none;
+            color: #FFFFFF;
+        }
 
 #
 # Screen saver, Thunar, Ristretto and notification preferences
