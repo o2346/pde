@@ -15,6 +15,7 @@
       - name: transmission-cli
       - name: graphviz
       - name: arduino-cli
+      - name: hyperfine
   become: no
   tasks:
 
@@ -223,20 +224,13 @@
       mode: '0644'
       content: |
         [ids]
-        #xps13 9320
+        #xps13 9310 / 9320
         0001:0001:6fb3735a
-        #xps13 9310 TBA
-
-        [global]
-        oneshot_timeout = 200
 
         [main]
-        leftcontrol = overload(fn, oneshot(doubletap))
-        rightcontrol = overload(fn, oneshot(doubletap))
-
-        [doubletap]
-        leftcontrol = esc
-        rightcontrol = esc
+        leftcontrol = layer(fn)
+        rightcontrol = layer(fn)
+        leftmeta = overload(meta, esc)
 
         [fn]
 
@@ -1092,7 +1086,6 @@
         - python3-virtualenv
         - gpick #https://stackoverflow.com/a/10243630
         - shellcheck
-        - hyperfine
     become: true
     #https://stackoverflow.com/questions/35942754/how-can-i-save-username-and-password-in-git
 
