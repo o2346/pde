@@ -460,3 +460,153 @@
     ansible.builtin.debug:
       msg: Restart Mozc (or reboot) to apply the direct kana setting if the Mozc server was already running.
     when: exam_mozc_kana is changed
+
+#
+# Optional browsers - install once from the latest upstream release.
+# Subsequent browser upgrades are deliberately outside PDE.
+#
+  - name: Browsers - Check existing installations
+    ansible.builtin.shell: |
+      if [ "$(dpkg-query -W -f='${db:Status-Status}' {{ item.package | quote }} 2>/dev/null)" = installed ]; then
+        exit 0
+      fi
+      for executable in {{ item.executables | map('quote') | join(' ') }}; do
+        case "$executable" in
+          /*) [ -f "$executable" ] && [ -x "$executable" ] && exit 0 ;;
+          *) command -v "$executable" >/dev/null 2>&1 && exit 0 ;;
+        esac
+      done
+      exit 1
+    loop:
+      - name: Thorium
+        package: thorium-browser
+        repository: gz83/thorium
+        executables:
+          - thorium-browser
+          - thorium
+          - /opt/chromium.org/thorium/thorium
+          - /opt/thorium/thorium
+          - "{{ exam_home }}/.local/bin/thorium"
+          - "{{ exam_home }}/.local/bin/thorium-browser"
+      - name: Helium
+        package: helium-bin
+        repository: imputnet/helium-linux
+        executables:
+          - helium
+          - helium-browser
+          - /opt/helium/helium
+          - "{{ exam_home }}/.local/bin/helium"
+          - "{{ exam_home }}/bin/helium"
+    loop_control:
+      label: "{{ item.name }}"
+    register: exam_browser_installed
+    changed_when: false
+    failed_when: exam_browser_installed.rc not in [0, 1]
+    check_mode: false
+
+  - name: Browsers - Install only missing browsers
+    vars:
+      exam_missing_browsers: "{{ exam_browser_installed.results | selectattr('rc', 'equalto', 1) | map(attribute='item') | list }}"
+      exam_cpu_flags: "{{ (exam_thorium_cpu.stdout | default('')).split() }}"
+      # AVX2 builds also require FMA and F16C. Do not select AVX512 automatically.
+      exam_thorium_profiles: >-
+        {{ ['arm64'] if exam_browser_arch.stdout == 'arm64' else
+           (['AVX2'] if (['avx', 'avx2', 'fma', 'f16c'] | difference(exam_cpu_flags) | length == 0) else []) +
+           (['AVX'] if 'avx' in exam_cpu_flags else []) +
+           (['SSE4'] if (['ssse3', 'sse4_1', 'sse4_2'] | difference(exam_cpu_flags) | length == 0) else []) +
+           (['SSE3'] if ('pni' in exam_cpu_flags or 'sse3' in exam_cpu_flags) else []) }}
+      # Prefer the highest supported published Thorium build in this release.
+      exam_release_assets: >-
+        {%- if item.item.name == 'Thorium' -%}
+          {%- set ns = namespace(matches=[]) -%}
+          {%- for profile in exam_thorium_profiles -%}
+            {%- if not ns.matches -%}
+              {%- set ns.matches = item.json.assets | selectattr('name', 'match', '^thorium-browser_.+_' ~ profile ~ '[.]deb$') | list -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ ns.matches }}
+        {%- else -%}
+          {{ item.json.assets | selectattr('name', 'match', '^helium-bin_.+_' ~ exam_browser_arch.stdout ~ '[.]deb$') | list }}
+        {%- endif -%}
+    when:
+      - not ansible_check_mode
+      - exam_missing_browsers | length > 0
+    block:
+      - name: Browsers - Determine native Debian architecture
+        ansible.builtin.command: dpkg --print-architecture
+        register: exam_browser_arch
+        changed_when: false
+
+      - name: Browsers - Require a supported architecture
+        ansible.builtin.assert:
+          that: exam_browser_arch.stdout in ['amd64', 'arm64']
+          fail_msg: No supported browser package architecture (amd64 or arm64).
+
+      - name: Thorium - Detect CPU instruction support
+        ansible.builtin.command:
+          argv:
+            - awk
+            - '-F:'
+            - '/^flags[[:space:]]*:/ {print $2; exit}'
+            - /proc/cpuinfo
+        register: exam_thorium_cpu
+        changed_when: false
+        when:
+          - exam_browser_arch.stdout == 'amd64'
+          - "'Thorium' in (exam_missing_browsers | map(attribute='name') | list)"
+
+      - name: Browsers - Query latest upstream releases
+        ansible.builtin.uri:
+          url: "https://api.github.com/repos/{{ item.repository }}/releases/latest"
+          headers:
+            Accept: application/vnd.github+json
+          return_content: true
+          timeout: 60
+        loop: "{{ exam_missing_browsers }}"
+        loop_control:
+          label: "{{ item.name }}"
+        register: exam_browser_releases
+
+      - name: Browsers - Validate compatible release asset and checksum
+        ansible.builtin.assert:
+          that:
+            - exam_release_assets | length == 1
+            - (exam_release_assets[0].digest | default('')) is match('^sha256:[0-9a-fA-F]{64}$')
+            - exam_release_assets[0].browser_download_url is match('^https://github[.]com/' ~ item.item.repository ~ '/releases/download/')
+          fail_msg: "No unique compatible checksummed .deb found for {{ item.item.name }} at {{ item.json.tag_name }}."
+        loop: "{{ exam_browser_releases.results }}"
+        loop_control:
+          label: "{{ item.item.name }} {{ item.json.tag_name }}"
+
+      - name: Browsers - Create temporary download directory
+        ansible.builtin.tempfile:
+          state: directory
+          prefix: pde-browsers-
+        register: exam_browser_temp
+
+      - name: Browsers - Download the selected packages
+        ansible.builtin.get_url:
+          url: "{{ exam_release_assets[0].browser_download_url }}"
+          checksum: "{{ exam_release_assets[0].digest }}"
+          dest: "{{ exam_browser_temp.path }}/{{ exam_release_assets[0].name }}"
+          mode: '0644'
+          timeout: 120
+        loop: "{{ exam_browser_releases.results }}"
+        loop_control:
+          label: "{{ exam_release_assets[0].name }}"
+
+      - name: Browsers - Install the downloaded packages
+        ansible.builtin.apt:
+          deb: "{{ exam_browser_temp.path }}/{{ exam_release_assets[0].name }}"
+          state: present
+        become: true
+        loop: "{{ exam_browser_releases.results }}"
+        loop_control:
+          label: "{{ exam_release_assets[0].name }}"
+
+    always:
+      - name: Browsers - Remove temporary downloads
+        ansible.builtin.file:
+          path: "{{ exam_browser_temp.path }}"
+          state: absent
+        when: exam_browser_temp.path is defined
