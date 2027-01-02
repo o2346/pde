@@ -16,6 +16,14 @@
       - name: graphviz
       - name: arduino-cli
       - name: hyperfine
+    pde_home: "{{ ansible_facts['env']['HOME'] }}"
+    pde_config: "{{ ansible_facts['env']['XDG_CONFIG_HOME'] | default(pde_home ~ '/.config', true) }}"
+    pde_data: "{{ ansible_facts['env']['XDG_DATA_HOME'] | default(pde_home ~ '/.local/share', true) }}"
+    # SSH sessions may not export the desktop user's D-Bus address.
+    pde_runtime: "{{ ansible_facts['env']['XDG_RUNTIME_DIR'] | default('/run/user/' ~ (ansible_facts['user_uid'] | string), true) }}"
+    pde_user_environment:
+      XDG_RUNTIME_DIR: "{{ pde_runtime }}"
+      DBUS_SESSION_BUS_ADDRESS: "{{ ansible_facts['env']['DBUS_SESSION_BUS_ADDRESS'] | default('unix:path=' ~ pde_runtime ~ '/bus', true) }}"
   become: no
   tasks:
 
@@ -721,6 +729,7 @@
         - fcitx5
         - fcitx5-mozc
         - im-config
+        - python3-protobuf # preserve Mozc's binary configuration when setting kana input
       state: latest
       install_recommends: yes
     become: true
@@ -1235,17 +1244,34 @@
 # neovim
 #
 #
-  - name: Create a directory if it does not exist
-    file:
-      path: ~/.config/nvim/
+  - name: Neovim - Create configuration directories
+    ansible.builtin.file:
+      path: "{{ pde_config }}/nvim/after/plugin"
       state: directory
       mode: '0755'
-  - name: Create symbolic link for neovim vimrc
-    file:
-      src: "~/.vimrc"
-      dest: "~/.config/nvim/init.vim"
+
+  - name: Neovim - Reuse vimrc
+    ansible.builtin.file:
+      src: "{{ pde_home }}/.vimrc"
+      dest: "{{ pde_config }}/nvim/init.vim"
       state: link
-      #https://docs.ansible.com/ansible/latest/collections/ansible/builtin/file_module.html
+      force: false
+
+  # xsel is already installed by Packages - Critical.
+  - name: Neovim - Ensure the Wayland clipboard provider when needed
+    ansible.builtin.apt:
+      name: wl-clipboard
+      state: present
+    become: true
+    when: ansible_facts['env']['XDG_SESSION_TYPE'] | default('') == 'wayland' or ansible_facts['env']['WAYLAND_DISPLAY'] | default('') | length > 0
+
+  - name: Neovim - Share the system clipboard
+    ansible.builtin.copy:
+      dest: "{{ pde_config }}/nvim/after/plugin/pde-clipboard.vim"
+      mode: '0644'
+      content: |
+        set clipboard+=unnamedplus
+
 #
 # Onedrive client Install
 # https://memo.laughk.org/2016/12/22/0000.html
@@ -1595,6 +1621,626 @@
   - name: Suppress notifications, annoying
     command: gsettings set org.gnome.desktop.notifications show-banners false
     when: desktop_schemas.rc == 0 and 'org.gnome.desktop.notifications' in desktop_schemas.stdout_lines
+
+
+#
+# Validated XFCE desktop preferences
+# Detect the installed desktop rather than relying on DISPLAY or SSH session type.
+#
+  - name: Desktop preferences - Check whether XFCE is installed
+    ansible.builtin.stat:
+      path: /usr/bin/xfce4-session
+    register: pde_xfce
+
+  - name: Desktop preferences - Configure XFCE
+    when: pde_xfce.stat.exists
+    block:
+      - name: Desktop preferences - Require an unprivileged user
+        ansible.builtin.assert:
+          that:
+            - ansible_facts['user_uid'] != 0
+          fail_msg: Run install.yml as the desktop user, not with sudo.
+
+      - name: Desktop preferences - Check the user D-Bus connection
+        ansible.builtin.command: xfconf-query --list
+        environment: "{{ pde_user_environment }}"
+        register: pde_xfconf_connection
+        changed_when: false
+        failed_when: false
+        check_mode: false
+
+      - name: Desktop preferences - Report unavailable XFCE user bus
+        ansible.builtin.debug:
+          msg: User D-Bus/Xfconf is unavailable; XFCE settings and touchpad preferences are deferred. Rerun as the desktop user with a working user bus.
+        when: pde_xfconf_connection.rc != 0
+
+      - name: Desktop preferences - Create configuration directories
+        ansible.builtin.file:
+          path: "{{ item }}"
+          state: directory
+          mode: '0755'
+        loop:
+          - "{{ pde_config }}/qterminal.org"
+          - "{{ pde_config }}/autostart"
+          - "{{ pde_config }}/xfce4"
+          - "{{ pde_config }}/gtk-3.0"
+          - "{{ pde_data }}/dbus-1/services"
+
+    #
+    # GTK3 - Kali-Dark appearance override
+    #
+      - name: GTK3 - Install black background and dark green selection
+        ansible.builtin.copy:
+          dest: "{{ pde_config }}/gtk-3.0/gtk.css"
+          mode: '0644'
+          backup: true
+          content: |
+            window.background,
+            .background,
+            .view:not(:selected),
+            .sidebar,
+            textview text,
+            headerbar,
+            .titlebar {
+                background-color: #000000;
+                background-image: none;
+            }
+            *:selected,
+            selection {
+                background-color: #133201;
+                background-image: none;
+                color: #FFFFFF;
+            }
+            @define-color theme_selected_bg_color #133201;
+            @define-color theme_unfocused_selected_bg_color #133201;
+            @define-color theme_selected_fg_color #FFFFFF;
+            @define-color theme_unfocused_selected_fg_color #FFFFFF;
+            .thunar .view:selected,
+            .thunar .view:selected:backdrop,
+            .thunar .view:active {
+                background-color: #133201;
+                background-image: none;
+                color: #FFFFFF;
+            }
+
+    #
+    # Screen saver, Thunar, Ristretto and notification preferences
+    #
+      - name: Desktop preferences - Configure XFCE applications
+        community.general.xfconf:
+          channel: "{{ item.channel }}"
+          property: "{{ item.property }}"
+          value_type: "{{ item.type }}"
+          value: "{{ item.value }}"
+          state: present
+        loop:
+          - { channel: xfce4-screensaver, property: /saver/enabled, type: bool, value: "false" }
+          - { channel: xfce4-screensaver, property: /saver/idle-activation/enabled, type: bool, value: "false" }
+          - { channel: thunar, property: /default-view, type: string, value: ThunarIconView }
+          - { channel: thunar, property: /last-view, type: string, value: ThunarIconView }
+          - { channel: thunar, property: /last-show-hidden, type: bool, value: "true" }
+          - { channel: thunar, property: /last-sort-column, type: string, value: THUNAR_COLUMN_DATE_MODIFIED }
+          - { channel: thunar, property: /last-sort-order, type: string, value: GTK_SORT_DESCENDING }
+          # Ristretto: fit to view (0), sort by date (2), descending (1).
+          - { channel: ristretto, property: /image/default-zoom, type: int, value: "0" }
+          - { channel: ristretto, property: /window/navigationbar/sort-type, type: uint, value: "2" }
+          - { channel: ristretto, property: /window/navigationbar/sort-order, type: uint, value: "1" }
+          - { channel: xfce4-notifyd, property: /do-not-disturb, type: bool, value: "true" }
+          - { channel: xfce4-notifyd, property: /gauge-ignores-dnd, type: bool, value: "false" }
+        environment: "{{ pde_user_environment }}"
+        when: pde_xfconf_connection.rc == 0
+        loop_control:
+          label: "{{ item.channel }}:{{ item.property }}"
+
+      - name: Thunar - Select the XFCE file manager
+        ansible.builtin.lineinfile:
+          path: "{{ pde_config }}/xfce4/helpers.rc"
+          regexp: '^FileManager='
+          line: FileManager=thunar
+          create: true
+          mode: '0644'
+
+      - name: Thunar - Check the default directory handler
+        ansible.builtin.command: xdg-mime query default inode/directory
+        register: pde_directory_handler
+        changed_when: false
+        check_mode: false
+
+      - name: Thunar - Set the default directory handler
+        ansible.builtin.command: xdg-mime default thunar.desktop inode/directory
+        when: pde_directory_handler.stdout | trim != 'thunar.desktop'
+
+    #
+    # QTerminal
+    #
+      - name: QTerminal - Set the view preferences
+        community.general.ini_file:
+          path: "{{ pde_config }}/qterminal.org/qterminal.ini"
+          section: General
+          option: "{{ item.option }}"
+          value: "{{ item.value }}"
+          no_extra_spaces: true
+          mode: '0600'
+        loop:
+          - { option: colorScheme, value: GreenOnBlack }
+          - { option: Borderless, value: "true" }
+
+      - name: QTerminal - Start at login
+        ansible.builtin.copy:
+          dest: "{{ pde_config }}/autostart/qterminal.desktop"
+          mode: '0644'
+          content: |
+            [Desktop Entry]
+            Type=Application
+            Name=QTerminal
+            Exec=qterminal
+            TryExec=qterminal
+            Terminal=false
+            Hidden=false
+
+    #
+    # Notifications
+    # XFCE's Do Not Disturb still allows critical notifications.
+    # Prevent both systemd user activation and direct D-Bus activation.
+    # This intentionally disables the desktop notification API for this user.
+    #
+      - name: Notifications - Prevent D-Bus activation
+        ansible.builtin.copy:
+          dest: "{{ pde_data }}/dbus-1/services/{{ item }}.service"
+          mode: '0644'
+          content: |
+            [D-BUS Service]
+            Name={{ item }}
+            Exec=/bin/false
+        loop:
+          - org.freedesktop.Notifications
+          - org.xfce.Notifyd
+
+      - name: Notifications - Check the XFCE notification service
+        ansible.builtin.command: systemctl --user show xfce4-notifyd.service --property=LoadState --value
+        environment: "{{ pde_user_environment }}"
+        register: pde_notifyd_service
+        changed_when: false
+        failed_when: false
+        check_mode: false
+
+      - name: Notifications - Stop and mask the XFCE notification service
+        ansible.builtin.systemd_service:
+          name: xfce4-notifyd.service
+          scope: user
+          state: stopped
+          masked: true
+        environment: "{{ pde_user_environment }}"
+        when:
+          - pde_notifyd_service.rc == 0
+          - pde_notifyd_service.stdout | trim not in ['', 'not-found']
+
+      - name: Notifications - Stop any remaining directly started notification daemon
+        ansible.builtin.command: "pkill -u {{ ansible_facts['user_uid'] }} -x xfce4-notifyd"
+        register: pde_notifyd_stop
+        changed_when: pde_notifyd_stop.rc == 0
+        failed_when: pde_notifyd_stop.rc not in [0, 1]
+
+    #
+    # Touchpad (XFCE/X11, libinput)
+    # Discover kernel input devices through udev, without DISPLAY or X11 access.
+    #
+      - name: Touchpad - Discover touchpads through udev
+        ansible.builtin.shell: |
+          set -e
+          command -v udevadm >/dev/null
+          for device in /sys/class/input/event*; do
+            [ -r "$device/device/name" ] || continue
+            if udevadm info --query=property --path="$device" | grep -qx 'ID_INPUT_TOUCHPAD=1'; then
+              cat "$device/device/name"
+            fi
+          done
+        register: pde_touchpads
+        changed_when: false
+        check_mode: false
+
+      - name: Touchpad - Enable tap to click persistently
+        community.general.xfconf:
+          channel: pointers
+          property: "/{{ item | replace(' ', '_') | regex_replace('[^A-Za-z0-9_-]', '') }}/Properties/libinput_Tapping_Enabled"
+          value_type: int
+          value: "1"
+          state: present
+        environment: "{{ pde_user_environment }}"
+        loop: "{{ pde_touchpads.stdout_lines | unique | list }}"
+        when: pde_xfconf_connection.rc == 0
+
+#
+# Fcitx5 and Mozc (English keyboard + Japanese direct kana)
+#
+  - name: Fcitx5 and Mozc - Configure input preferences
+    when: avoid_some is failed
+    block:
+      - name: Fcitx5 - Ensure configuration directory
+        ansible.builtin.file:
+          path: "{{ pde_config }}/fcitx5/conf"
+          state: directory
+          mode: '0700'
+
+      - name: Fcitx5 - Reset to English on focus in
+        community.general.ini_file:
+          path: "{{ pde_config }}/fcitx5/config"
+          section: Behavior
+          option: "{{ item.option }}"
+          value: "{{ item.value }}"
+          no_extra_spaces: true
+          mode: '0600'
+        loop:
+          - { option: ActiveByDefault, value: "False" }
+          - { option: resetStateWhenFocusIn, value: All }
+          - { option: ShareInputState, value: "No" }
+        register: pde_fcitx_behavior
+
+      - name: Fcitx5 - Always use the built-in dark candidate window
+        community.general.ini_file:
+          path: "{{ pde_config }}/fcitx5/conf/classicui.conf"
+          section: null
+          option: "{{ item.option }}"
+          value: "{{ item.value }}"
+          no_extra_spaces: true
+          mode: '0600'
+        loop:
+          - { option: Theme, value: default-dark }
+          - { option: UseDarkTheme, value: "False" }
+        register: pde_fcitx_theme
+
+      - name: Mozc - Start Japanese input in Hiragana mode
+        community.general.ini_file:
+          path: "{{ pde_config }}/fcitx5/conf/mozc.conf"
+          section: null
+          option: InitialMode
+          value: Hiragana
+          no_extra_spaces: true
+          mode: '0600'
+        register: pde_mozc_mode
+
+      # Mozc stores its Roman/Kana preference in a binary protocol buffer.
+      # mozc.config.Config.preedit_method is field 40; KANA = 1.
+      # Decode only that field and retain all unknown fields (other preferences).
+      - name: Mozc - Select direct kana-key input
+        ansible.builtin.command:
+          argv:
+            - /usr/bin/python3
+            - -c
+            - |
+              import pathlib
+              import os
+              import shutil
+              import sys
+              import tempfile
+              from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+              home, config_home = map(pathlib.Path, sys.argv[1:])
+              legacy = home / ".mozc"
+              path = ((legacy if legacy.is_dir() else config_home / "mozc") / "config1.db").resolve()
+
+              schema = descriptor_pb2.FileDescriptorProto(name="pde_mozc.proto", syntax="proto2")
+              message = schema.message_type.add(name="MozcConfig")
+              message.field.add(name="preedit_method", number=40, label=1, type=13)
+              pool = descriptor_pool.DescriptorPool()
+              pool.Add(schema)
+              descriptor = pool.FindMessageTypeByName("MozcConfig")
+              if hasattr(message_factory, "GetMessageClass"):
+                  config_type = message_factory.GetMessageClass(descriptor)
+              else:
+                  config_type = message_factory.MessageFactory(pool).GetPrototype(descriptor)
+              config = config_type()
+              if path.exists():
+                  config.ParseFromString(path.read_bytes())
+              if config.preedit_method == 1:
+                  print("unchanged")
+                  sys.exit(0)
+
+              config.preedit_method = 1
+              path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+              backup = path.with_name(path.name + ".pde-backup")
+              if path.exists() and not backup.exists():
+                  shutil.copy2(path, backup)
+              with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                  tmp_path = pathlib.Path(tmp.name)
+                  tmp.write(config.SerializeToString())
+              try:
+                  os.replace(tmp_path, path)
+              finally:
+                  tmp_path.unlink(missing_ok=True)
+              print("changed")
+            - "{{ pde_home }}"
+            - "{{ pde_config }}"
+        register: pde_mozc_kana
+        changed_when: pde_mozc_kana.stdout == 'changed'
+
+      - name: Fcitx5 - Check whether the user daemon is running
+        ansible.builtin.command: busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.fcitx.Fcitx5
+        environment: "{{ pde_user_environment }}"
+        register: pde_fcitx_running
+        changed_when: false
+        failed_when: false
+        check_mode: false
+
+      - name: Fcitx5 - Check for a running process if D-Bus is unavailable
+        ansible.builtin.command: "pgrep -u {{ ansible_facts['user_uid'] }} -x fcitx5"
+        register: pde_fcitx_process
+        changed_when: false
+        failed_when: pde_fcitx_process.rc not in [0, 1]
+        check_mode: false
+        when: pde_fcitx_running.rc != 0
+
+      - name: Fcitx5 - Report deferred live group configuration
+        ansible.builtin.debug:
+          msg: Fcitx5 is running but its user D-Bus is unavailable. Rerun with a working user bus; the live input method profile is left untouched.
+        when:
+          - pde_fcitx_running.rc != 0
+          - pde_fcitx_process.rc == 0
+
+      # The running daemon saves its in-memory profile. Use its D-Bus API
+      # instead of overwriting that file while Fcitx5 is active.
+      - name: Fcitx5 - Configure the running input method group
+        when:
+          - pde_fcitx_running.rc == 0
+          - pde_fcitx_running.stdout | trim == 'b true'
+        environment: "{{ pde_user_environment }}"
+        vars:
+          pde_fcitx_methods: "{{ (pde_fcitx_available.stdout | from_json).data[0] | map(attribute=0) | list }}"
+        block:
+          - name: Fcitx5 - Read current input method group
+            ansible.builtin.command: busctl --user --json=short call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 CurrentInputMethodGroup
+            register: pde_fcitx_group
+            changed_when: false
+            check_mode: false
+
+          - name: Fcitx5 - Read available input methods
+            ansible.builtin.command: busctl --user --json=short call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 AvailableInputMethods
+            register: pde_fcitx_available
+            changed_when: false
+            check_mode: false
+
+          - name: Fcitx5 - Report when the running daemon must be restarted
+            ansible.builtin.debug:
+              msg: English US or Mozc is not registered in the running daemon yet. Restart Fcitx5 (or reboot) and rerun provisioning to configure the input method group.
+            when: "'keyboard-us' not in pde_fcitx_methods or 'mozc' not in pde_fcitx_methods"
+
+          - name: Fcitx5 - Read current group members
+            ansible.builtin.command:
+              argv:
+                - busctl
+                - --user
+                - --json=short
+                - call
+                - org.fcitx.Fcitx5
+                - /controller
+                - org.fcitx.Fcitx.Controller1
+                - InputMethodGroupInfo
+                - s
+                - "{{ (pde_fcitx_group.stdout | from_json).data[0] }}"
+            register: pde_fcitx_members
+            changed_when: false
+            check_mode: false
+            when: "'keyboard-us' in pde_fcitx_methods and 'mozc' in pde_fcitx_methods"
+
+          - name: Fcitx5 - Set English US and Mozc in the active group
+            ansible.builtin.command:
+              argv:
+                - busctl
+                - --user
+                - call
+                - org.fcitx.Fcitx5
+                - /controller
+                - org.fcitx.Fcitx.Controller1
+                - SetInputMethodGroupInfo
+                - 'ssa(ss)'
+                - "{{ (pde_fcitx_group.stdout | from_json).data[0] }}"
+                - us
+                - '2'
+                - keyboard-us
+                - ''
+                - mozc
+                - ''
+            when:
+              - "'keyboard-us' in pde_fcitx_methods and 'mozc' in pde_fcitx_methods"
+              - (pde_fcitx_members.stdout | from_json).data != ['us', [['keyboard-us', ''], ['mozc', '']]]
+
+          - name: Fcitx5 - Reload focus policy
+            ansible.builtin.command: busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadConfig
+            when: pde_fcitx_behavior is changed
+
+          - name: Fcitx5 - Reload candidate theme
+            ansible.builtin.command: busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadAddonConfig s classicui
+            when: pde_fcitx_theme is changed
+
+          - name: Fcitx5 - Reload Mozc addon
+            ansible.builtin.command: busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadAddonConfig s mozc
+            when:
+              - "'mozc' in pde_fcitx_methods"
+              - pde_mozc_mode is changed or pde_mozc_kana is changed
+
+      - name: Fcitx5 - Configure the default group while the daemon is stopped
+        ansible.builtin.copy:
+          dest: "{{ pde_config }}/fcitx5/profile"
+          mode: '0600'
+          backup: true
+          content: |
+            [Groups/0]
+            Name=Default
+            Default Layout=us
+            DefaultIM=mozc
+
+            [Groups/0/Items/0]
+            Name=keyboard-us
+            Layout=
+
+            [Groups/0/Items/1]
+            Name=mozc
+            Layout=
+
+            [GroupOrder]
+            0=Default
+        when: >-
+          (pde_fcitx_running.rc == 0 and pde_fcitx_running.stdout | trim == 'b false') or
+          (pde_fcitx_running.rc != 0 and pde_fcitx_process.rc == 1)
+
+      - name: Mozc - Report when the server needs to reload the kana preference
+        ansible.builtin.debug:
+          msg: Restart Mozc (or reboot) to apply the direct kana setting if the Mozc server was already running.
+        when: pde_mozc_kana is changed
+
+#
+# Thorium and Helium - install once from the latest upstream release.
+# Subsequent browser upgrades are deliberately outside PDE.
+#
+  - name: Browsers - Provision Thorium and Helium when not omitted
+    when: avoid_some is failed
+    block:
+      - name: Browsers - Check existing installations
+        ansible.builtin.shell: |
+          if [ "$(dpkg-query -W -f='${db:Status-Status}' {{ item.package | quote }} 2>/dev/null)" = installed ]; then
+            exit 0
+          fi
+          for executable in {{ item.executables | map('quote') | join(' ') }}; do
+            case "$executable" in
+              /*) [ -f "$executable" ] && [ -x "$executable" ] && exit 0 ;;
+              *) command -v "$executable" >/dev/null 2>&1 && exit 0 ;;
+            esac
+          done
+          exit 1
+        loop:
+          - name: Thorium
+            package: thorium-browser
+            repository: gz83/thorium
+            executables:
+              - thorium-browser
+              - thorium
+              - /opt/chromium.org/thorium/thorium
+              - /opt/thorium/thorium
+              - "{{ pde_home }}/.local/bin/thorium"
+              - "{{ pde_home }}/.local/bin/thorium-browser"
+          - name: Helium
+            package: helium-bin
+            repository: imputnet/helium-linux
+            executables:
+              - helium
+              - helium-browser
+              - /opt/helium/helium
+              - "{{ pde_home }}/.local/bin/helium"
+              - "{{ pde_home }}/bin/helium"
+        loop_control:
+          label: "{{ item.name }}"
+        register: pde_browser_installed
+        changed_when: false
+        failed_when: pde_browser_installed.rc not in [0, 1]
+        check_mode: false
+
+      - name: Browsers - Install only missing browsers
+        vars:
+          pde_missing_browsers: "{{ pde_browser_installed.results | selectattr('rc', 'equalto', 1) | map(attribute='item') | list }}"
+          pde_cpu_flags: "{{ (pde_thorium_cpu.stdout | default('')).split() }}"
+          # AVX2 builds also require FMA and F16C. Do not select AVX512 automatically.
+          pde_thorium_profiles: >-
+            {{ ['arm64'] if pde_browser_arch.stdout == 'arm64' else
+               (['AVX2'] if (['avx', 'avx2', 'fma', 'f16c'] | difference(pde_cpu_flags) | length == 0) else []) +
+               (['AVX'] if 'avx' in pde_cpu_flags else []) +
+               (['SSE4'] if (['ssse3', 'sse4_1', 'sse4_2'] | difference(pde_cpu_flags) | length == 0) else []) +
+               (['SSE3'] if ('pni' in pde_cpu_flags or 'sse3' in pde_cpu_flags) else []) }}
+          # Prefer the highest supported published Thorium build in this release.
+          pde_release_assets: >-
+            {%- if item.item.name == 'Thorium' -%}
+              {%- set ns = namespace(matches=[]) -%}
+              {%- for profile in pde_thorium_profiles -%}
+                {%- if not ns.matches -%}
+                  {%- set ns.matches = item.json.assets | selectattr('name', 'match', '^thorium-browser_.+_' ~ profile ~ '[.]deb$') | list -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ ns.matches }}
+            {%- else -%}
+              {{ item.json.assets | selectattr('name', 'match', '^helium-bin_.+_' ~ pde_browser_arch.stdout ~ '[.]deb$') | list }}
+            {%- endif -%}
+        when:
+          - not ansible_check_mode
+          - pde_missing_browsers | length > 0
+        block:
+          - name: Browsers - Determine native Debian architecture
+            ansible.builtin.command: dpkg --print-architecture
+            register: pde_browser_arch
+            changed_when: false
+
+          - name: Browsers - Require a supported architecture
+            ansible.builtin.assert:
+              that: pde_browser_arch.stdout in ['amd64', 'arm64']
+              fail_msg: No supported browser package architecture (amd64 or arm64).
+
+          - name: Thorium - Detect CPU instruction support
+            ansible.builtin.command:
+              argv:
+                - awk
+                - '-F:'
+                - '/^flags[[:space:]]*:/ {print $2; exit}'
+                - /proc/cpuinfo
+            register: pde_thorium_cpu
+            changed_when: false
+            when:
+              - pde_browser_arch.stdout == 'amd64'
+              - "'Thorium' in (pde_missing_browsers | map(attribute='name') | list)"
+
+          - name: Browsers - Query latest upstream releases
+            ansible.builtin.uri:
+              url: "https://api.github.com/repos/{{ item.repository }}/releases/latest"
+              headers:
+                Accept: application/vnd.github+json
+              return_content: true
+              timeout: 60
+            loop: "{{ pde_missing_browsers }}"
+            loop_control:
+              label: "{{ item.name }}"
+            register: pde_browser_releases
+
+          - name: Browsers - Validate compatible release asset and checksum
+            ansible.builtin.assert:
+              that:
+                - pde_release_assets | length == 1
+                - (pde_release_assets[0].digest | default('')) is match('^sha256:[0-9a-fA-F]{64}$')
+                - pde_release_assets[0].browser_download_url is match('^https://github[.]com/' ~ item.item.repository ~ '/releases/download/')
+              fail_msg: "No unique compatible checksummed .deb found for {{ item.item.name }} at {{ item.json.tag_name }}."
+            loop: "{{ pde_browser_releases.results }}"
+            loop_control:
+              label: "{{ item.item.name }} {{ item.json.tag_name }}"
+
+          - name: Browsers - Create temporary download directory
+            ansible.builtin.tempfile:
+              state: directory
+              prefix: pde-browsers-
+            register: pde_browser_temp
+
+          - name: Browsers - Download the selected packages
+            ansible.builtin.get_url:
+              url: "{{ pde_release_assets[0].browser_download_url }}"
+              checksum: "{{ pde_release_assets[0].digest }}"
+              dest: "{{ pde_browser_temp.path }}/{{ pde_release_assets[0].name }}"
+              mode: '0644'
+              timeout: 120
+            loop: "{{ pde_browser_releases.results }}"
+            loop_control:
+              label: "{{ pde_release_assets[0].name }}"
+
+          - name: Browsers - Install the downloaded packages
+            ansible.builtin.apt:
+              deb: "{{ pde_browser_temp.path }}/{{ pde_release_assets[0].name }}"
+              state: present
+            become: true
+            loop: "{{ pde_browser_releases.results }}"
+            loop_control:
+              label: "{{ pde_release_assets[0].name }}"
+
+        always:
+          - name: Browsers - Remove temporary downloads
+            ansible.builtin.file:
+              path: "{{ pde_browser_temp.path }}"
+              state: absent
+            when: pde_browser_temp.path is defined
+
 
 #
 # npm global packages upgrade
