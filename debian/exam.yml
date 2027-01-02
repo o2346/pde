@@ -244,3 +244,219 @@
       state: present
     environment: "{{ exam_user_environment }}"
     loop: "{{ exam_touchpads.stdout_lines | unique | list }}"
+
+#
+# Fcitx5 and Mozc (English keyboard + Japanese direct kana)
+#
+  - name: Fcitx5 - Ensure configuration directory
+    ansible.builtin.file:
+      path: "{{ exam_config }}/fcitx5/conf"
+      state: directory
+      mode: '0700'
+
+  - name: Fcitx5 - Reset to English on focus in
+    community.general.ini_file:
+      path: "{{ exam_config }}/fcitx5/config"
+      section: Behavior
+      option: "{{ item.option }}"
+      value: "{{ item.value }}"
+      no_extra_spaces: true
+      mode: '0600'
+    loop:
+      - { option: ActiveByDefault, value: "False" }
+      - { option: resetStateWhenFocusIn, value: All }
+      - { option: ShareInputState, value: "No" }
+    register: exam_fcitx_behavior
+
+  - name: Fcitx5 - Always use the built-in dark candidate window
+    community.general.ini_file:
+      path: "{{ exam_config }}/fcitx5/conf/classicui.conf"
+      section: null
+      option: "{{ item.option }}"
+      value: "{{ item.value }}"
+      no_extra_spaces: true
+      mode: '0600'
+    loop:
+      - { option: Theme, value: default-dark }
+      - { option: UseDarkTheme, value: "False" }
+    register: exam_fcitx_theme
+
+  - name: Mozc - Start Japanese input in Hiragana mode
+    community.general.ini_file:
+      path: "{{ exam_config }}/fcitx5/conf/mozc.conf"
+      section: null
+      option: InitialMode
+      value: Hiragana
+      no_extra_spaces: true
+      mode: '0600'
+    register: exam_mozc_mode
+
+  - name: Mozc - Ensure the Python protobuf library
+    ansible.builtin.apt:
+      name: python3-protobuf
+      state: present
+    become: true
+
+  # Mozc stores its Roman/Kana preference in a binary protocol buffer.
+  # mozc.config.Config.preedit_method is field 40; KANA = 1.
+  # Decode only that field and retain all unknown fields (other preferences).
+  - name: Mozc - Select direct kana-key input
+    ansible.builtin.command:
+      argv:
+        - /usr/bin/python3
+        - -c
+        - |
+          import pathlib
+          import os
+          import shutil
+          import sys
+          import tempfile
+          from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+          home, config_home = map(pathlib.Path, sys.argv[1:])
+          legacy = home / ".mozc"
+          path = ((legacy if legacy.is_dir() else config_home / "mozc") / "config1.db").resolve()
+
+          schema = descriptor_pb2.FileDescriptorProto(name="pde_mozc.proto", syntax="proto2")
+          message = schema.message_type.add(name="MozcConfig")
+          message.field.add(name="preedit_method", number=40, label=1, type=13)
+          pool = descriptor_pool.DescriptorPool()
+          pool.Add(schema)
+          descriptor = pool.FindMessageTypeByName("MozcConfig")
+          if hasattr(message_factory, "GetMessageClass"):
+              config_type = message_factory.GetMessageClass(descriptor)
+          else:
+              config_type = message_factory.MessageFactory(pool).GetPrototype(descriptor)
+          config = config_type()
+          if path.exists():
+              config.ParseFromString(path.read_bytes())
+          if config.preedit_method == 1:
+              print("unchanged")
+              sys.exit(0)
+
+          config.preedit_method = 1
+          path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+          backup = path.with_name(path.name + ".pde-backup")
+          if path.exists() and not backup.exists():
+              shutil.copy2(path, backup)
+          with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+              tmp_path = pathlib.Path(tmp.name)
+              tmp.write(config.SerializeToString())
+          try:
+              os.replace(tmp_path, path)
+          finally:
+              tmp_path.unlink(missing_ok=True)
+          print("changed")
+        - "{{ exam_home }}"
+        - "{{ exam_config }}"
+    register: exam_mozc_kana
+    changed_when: exam_mozc_kana.stdout == 'changed'
+
+  - name: Fcitx5 - Check whether the user daemon is running
+    ansible.builtin.command: busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.fcitx.Fcitx5
+    environment: "{{ exam_user_environment }}"
+    register: exam_fcitx_running
+    changed_when: false
+    check_mode: false
+
+  # The running daemon saves its in-memory profile. Use its D-Bus API
+  # instead of overwriting that file while Fcitx5 is active.
+  - name: Fcitx5 - Configure the running input method group
+    when: exam_fcitx_running.stdout | trim == 'b true'
+    environment: "{{ exam_user_environment }}"
+    block:
+      - name: Fcitx5 - Read current input method group
+        ansible.builtin.command: busctl --user --json=short call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 CurrentInputMethodGroup
+        register: exam_fcitx_group
+        changed_when: false
+        check_mode: false
+
+      - name: Fcitx5 - Read available input methods
+        ansible.builtin.command: busctl --user --json=short call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 AvailableInputMethods
+        register: exam_fcitx_available
+        changed_when: false
+        check_mode: false
+
+      - name: Fcitx5 - Verify both requested input methods are available
+        ansible.builtin.assert:
+          that:
+            - "'keyboard-us' in ((exam_fcitx_available.stdout | from_json).data[0] | map(attribute=0) | list)"
+            - "'mozc' in ((exam_fcitx_available.stdout | from_json).data[0] | map(attribute=0) | list)"
+          fail_msg: English US or Mozc is not registered. Ensure baseline provisioning is complete and restart Fcitx5.
+
+      - name: Fcitx5 - Read current group members
+        ansible.builtin.command:
+          argv:
+            - busctl
+            - --user
+            - --json=short
+            - call
+            - org.fcitx.Fcitx5
+            - /controller
+            - org.fcitx.Fcitx.Controller1
+            - InputMethodGroupInfo
+            - s
+            - "{{ (exam_fcitx_group.stdout | from_json).data[0] }}"
+        register: exam_fcitx_members
+        changed_when: false
+        check_mode: false
+
+      - name: Fcitx5 - Set English US and Mozc in the active group
+        ansible.builtin.command:
+          argv:
+            - busctl
+            - --user
+            - call
+            - org.fcitx.Fcitx5
+            - /controller
+            - org.fcitx.Fcitx.Controller1
+            - SetInputMethodGroupInfo
+            - 'ssa(ss)'
+            - "{{ (exam_fcitx_group.stdout | from_json).data[0] }}"
+            - us
+            - '2'
+            - keyboard-us
+            - ''
+            - mozc
+            - ''
+        when: (exam_fcitx_members.stdout | from_json).data != ['us', [['keyboard-us', ''], ['mozc', '']]]
+
+      - name: Fcitx5 - Reload focus policy
+        ansible.builtin.command: busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadConfig
+        when: exam_fcitx_behavior is changed
+
+      - name: Fcitx5 - Reload candidate theme
+        ansible.builtin.command: busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadAddonConfig s classicui
+        when: exam_fcitx_theme is changed
+
+      - name: Fcitx5 - Reload Mozc addon
+        ansible.builtin.command: busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadAddonConfig s mozc
+        when: exam_mozc_mode is changed or exam_mozc_kana is changed
+
+  - name: Fcitx5 - Configure the default group while the daemon is stopped
+    ansible.builtin.copy:
+      dest: "{{ exam_config }}/fcitx5/profile"
+      mode: '0600'
+      backup: true
+      content: |
+        [Groups/0]
+        Name=Default
+        Default Layout=us
+        DefaultIM=mozc
+
+        [Groups/0/Items/0]
+        Name=keyboard-us
+        Layout=
+
+        [Groups/0/Items/1]
+        Name=mozc
+        Layout=
+
+        [GroupOrder]
+        0=Default
+    when: exam_fcitx_running.stdout | trim == 'b false'
+
+  - name: Mozc - Report when the server needs to reload the kana preference
+    ansible.builtin.debug:
+      msg: Restart Mozc (or reboot) to apply the direct kana setting if the Mozc server was already running.
+    when: exam_mozc_kana is changed
