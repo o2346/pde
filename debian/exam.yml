@@ -5,6 +5,11 @@
     exam_home: "{{ ansible_facts['env']['HOME'] }}"
     exam_config: "{{ ansible_facts['env']['XDG_CONFIG_HOME'] | default(exam_home ~ '/.config', true) }}"
     exam_data: "{{ ansible_facts['env']['XDG_DATA_HOME'] | default(exam_home ~ '/.local/share', true) }}"
+    # SSH sessions may not export the desktop user's D-Bus address.
+    exam_runtime: "{{ ansible_facts['env']['XDG_RUNTIME_DIR'] | default('/run/user/' ~ (ansible_facts['user_uid'] | string), true) }}"
+    exam_user_environment:
+      XDG_RUNTIME_DIR: "{{ exam_runtime }}"
+      DBUS_SESSION_BUS_ADDRESS: "{{ ansible_facts['env']['DBUS_SESSION_BUS_ADDRESS'] | default('unix:path=' ~ exam_runtime ~ '/bus', true) }}"
   become: no
   tasks:
 
@@ -46,14 +51,19 @@
 #https://bill.harding.blog/2017/12/27/toward-a-linux-touchpad-as-smooth-as-macbook-pro/
 
 #
-# Optional desktop preferences (run as the logged-in desktop user)
+# Optional desktop preferences (run as the desktop user, locally or via SSH)
 #
-  - name: Desktop preferences - Require a user session
+  - name: Desktop preferences - Require an unprivileged user
     ansible.builtin.assert:
       that:
         - ansible_facts['user_uid'] != 0
-        - ansible_facts['env']['DBUS_SESSION_BUS_ADDRESS'] | default('') | length > 0
-      fail_msg: Run exam.yml as the logged-in desktop user, not with sudo.
+      fail_msg: Run exam.yml as the desktop user, not with sudo.
+
+  - name: Desktop preferences - Check the user D-Bus connection
+    ansible.builtin.command: xfconf-query --list
+    environment: "{{ exam_user_environment }}"
+    changed_when: false
+    check_mode: false
 
   - name: Desktop preferences - Create configuration directories
     ansible.builtin.file:
@@ -91,6 +101,7 @@
       - { channel: ristretto, property: /window/navigationbar/sort-order, type: uint, value: "1" }
       - { channel: xfce4-notifyd, property: /do-not-disturb, type: bool, value: "true" }
       - { channel: xfce4-notifyd, property: /gauge-ignores-dnd, type: bool, value: "false" }
+    environment: "{{ exam_user_environment }}"
     loop_control:
       label: "{{ item.channel }}:{{ item.property }}"
 
@@ -183,6 +194,7 @@
 
   - name: Notifications - Check the XFCE notification service
     ansible.builtin.command: systemctl --user show xfce4-notifyd.service --property=LoadState --value
+    environment: "{{ exam_user_environment }}"
     register: exam_notifyd_service
     changed_when: false
     failed_when: false
@@ -194,6 +206,7 @@
       scope: user
       state: stopped
       masked: true
+    environment: "{{ exam_user_environment }}"
     when:
       - exam_notifyd_service.rc == 0
       - exam_notifyd_service.stdout | trim not in ['', 'not-found']
@@ -206,22 +219,21 @@
 
 #
 # Touchpad (XFCE/X11, libinput)
+# Discover kernel input devices through udev, without DISPLAY or X11 access.
 #
-  - name: Touchpad - Discover devices supporting tap to click
+  - name: Touchpad - Discover touchpads through udev
     ansible.builtin.shell: |
       set -e
-      ids=$(xinput list --id-only)
-      for id in $ids; do
-        if xinput list-props "$id" | grep -qE '^[[:space:]]*libinput Tapping Enabled \('; then
-          xinput list --name-only "$id"
+      command -v udevadm >/dev/null
+      for device in /sys/class/input/event*; do
+        [ -r "$device/device/name" ] || continue
+        if udevadm info --query=property --path="$device" | grep -qx 'ID_INPUT_TOUCHPAD=1'; then
+          cat "$device/device/name"
         fi
       done
     register: exam_touchpads
     changed_when: false
     check_mode: false
-    when:
-      - ansible_facts['env']['DISPLAY'] | default('') | length > 0
-      - ansible_facts['env']['XDG_SESSION_TYPE'] | default('') != 'wayland'
 
   - name: Touchpad - Enable tap to click persistently
     community.general.xfconf:
@@ -230,4 +242,5 @@
       value_type: int
       value: "1"
       state: present
-    loop: "{{ exam_touchpads.stdout_lines | default([]) | unique | list }}"
+    environment: "{{ exam_user_environment }}"
+    loop: "{{ exam_touchpads.stdout_lines | unique | list }}"
